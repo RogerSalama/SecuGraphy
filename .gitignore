@@ -1,7 +1,5 @@
 .codelens/
 __pycache__/
 .venv/
-downloads/*
 keys/*
 !keys/.gitkeep
-!downloads/.gitkeep

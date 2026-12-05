@@ -1,6 +1,6 @@
 # Secugraphy
 
-**Secugraphy** is a Python-based hybrid-cryptography communication suite. It protects both **data at rest** (password-encrypted private keys on disk) and **data in transit** (authenticated, end-to-end encrypted TCP chat and file transfers) by combining asymmetric key exchange, symmetric stream encryption, cryptographic hashing, and multithreaded producer-consumer queues.
+**Secugraphy** is a Python-based hybrid-cryptography communication suite. It protects both **data at rest** (password-encrypted private keys on disk) and **data in transit** (authenticated, end-to-end encrypted TCP messaging) by combining asymmetric key exchange, symmetric stream encryption, cryptographic hashing, and multithreaded producer-consumer queues.
 
 ---
 
@@ -8,12 +8,12 @@
 
 | Security Requirement | Algorithm / Mechanism | Purpose in Secugraphy |
 | :--- | :--- | :--- |
-| **Symmetric Block Cipher** | **AES-128** (`MODE_EAX`) | Fast bulk encryption and authenticated integrity tags for chat messages, file chunks, and stored private keys. |
+| **Symmetric Block Cipher** | **AES-128** (`MODE_EAX`) | Fast bulk encryption and authenticated integrity tags for chat messages and stored private keys. |
 | **Public Key Cryptosystem** | **RSA-2048** (`PKCS1_OAEP`) | Asymmetric key wrapping to securely exchange ephemeral AES session keys over an untrusted network. |
 | **Cryptographic Hashing** | **SHA-256** & **PBKDF2-HMAC-SHA256** | Payload integrity digests (`SHA-256`) and salted password hashing / key derivation (`PBKDF2`). |
 | **Key Management** | CSPRNG + Encrypted Keystore | Generates fresh 16-byte AES session keys per connection and encrypts user private keys at rest. |
 | **Authentication** | Salted Password Challenge | Verifies user credentials against salted PBKDF2 digests before allowing session key exchange. |
-| **Internet Service Security** | Multithreaded TCP Socket Protocol | Secures a live multi-client TCP chat and file-transfer application using non-blocking worker queues. |
+| **Internet Service Security** | Multithreaded TCP Socket Protocol | Secures a live multi-client TCP chat application using non-blocking worker queues. |
 
 ---
 
@@ -60,11 +60,10 @@ Secugraphy/
 │   ├── hashing.py               # Module 3: SHA-256 integrity digests & PBKDF2 key derivation
 │   ├── key_manager.py           # Module 4: Session key generation, RSA wrapping & disk keystore
 │   └── auth.py                  # Module 5: Salted password registration & user authentication
-├── downloads/                   # Destination folder for decrypted files received via file transfer
 ├── keys/                        # Local keystore: users.json, public keys (*_pub.pem), encrypted private keys (*_priv.enc)
 ├── worker.py                    # Multithreaded EncryptionWorker & DecryptionWorker queue pipeline
 ├── server.py                    # Module 6 (Host): Multi-client TCP server, handshake handler & message router
-├── client.py                    # Module 6 (Client): Interactive CLI for chat & encrypted file transfer
+├── client.py                    # Module 6 (Client): Interactive CLI for encrypted TCP chat
 ├── requirements.txt             # Python dependencies (pycryptodome)
 └── README.md                    # Project architecture, import rules, and data-flow documentation
 ```
@@ -117,14 +116,13 @@ Secugraphy/
   * **What goes here:** Background `threading.Thread` workers (`EncryptionWorker` and `DecryptionWorker`) bridging plain `queue.Queue` buffers to encrypted `queue.Queue` buffers so network I/O never blocks on cryptography.
 
 * **`server.py` — Module 6: TCP Server**
-  * **What goes here:** Multi-client TCP socket server (`0.0.0.0:9000`). Unlocks `keys/server_priv.enc` at startup, authenticates connecting clients, unwraps each client's AES session key, spawns dedicated worker queues per client, routes chat messages, and writes received files into `downloads/`.
+  * **What goes here:** Multi-client TCP socket server (`0.0.0.0:9000`). Unlocks `keys/server_priv.enc` at startup, authenticates connecting clients, unwraps each client's AES session key, spawns dedicated worker queues per client, and routes chat messages.
 
 * **`client.py` — Module 6: TCP Client**
-  * **What goes here:** Terminal application for users. Handles local registration/login, connects to `server.py`, performs the authentication and session key handshake, and runs concurrent threads for sending user input/files and printing incoming decrypted messages.
+  * **What goes here:** Terminal application for users. Handles local registration/login, connects to `server.py`, performs the authentication and session key handshake, and runs concurrent threads for sending user messages and printing incoming decrypted messages.
 
-* **`keys/` & `downloads/` (Runtime Directories)**
-  * `keys/` holds `server_pub.pem`, `server_priv.enc`, `users.json`, and registered user key files.
-  * `downloads/` stores decrypted files transferred over the secure channel.
+* **`keys/` (Runtime Keystore Directory)**
+  * Holds `server_pub.pem`, `server_priv.enc`, `users.json`, and registered user key files (`<username>_pub.pem` and `<username>_priv.enc`).
 
 ---
 
@@ -191,7 +189,7 @@ auth.register_user()
 ```
 
 ### Stage 2: Connection Handshake (Authentication + Session Key Exchange)
-Before any chat message or file is transmitted, `client.py` and `server.py` establish trust and share a secret session key over a newline-delimited JSON TCP stream:
+Before any chat message is transmitted, `client.py` and `server.py` establish trust and share a secret session key over a newline-delimited JSON TCP stream:
 
 ```text
   client.py                                                       server.py
@@ -213,12 +211,12 @@ Before any chat message or file is transmitted, `client.py` and `server.py` esta
   [Starts EncryptionWorker & DecryptionWorker]                 [Starts EncryptionWorker & DecryptionWorker]
 ```
 
-### Stage 3: Multithreaded Runtime Data Pipeline (Chat & File Transfer)
+### Stage 3: Multithreaded Runtime Data Pipeline (Message Transfer)
 Once `READY` is received, both `client.py` and `server.py` pass the identical 16-byte `session_key` into their local `EncryptionWorker` and `DecryptionWorker` threads (`worker.py`).
 
 ```text
 SENDER SIDE (e.g., client.py)
-  [CLI Input / File Reader]
+  [CLI Message Input]
          │  raw bytes
          ▼
   (outbound_plaintext_q)
@@ -251,7 +249,7 @@ RECEIVER SIDE (e.g., server.py)                                      TCP Socket
   (inbound_plaintext_q)
          │
          ▼
-  [Terminal Display / Write to downloads/]
+  [Terminal Chat Display]
 ```
 
 ---
@@ -272,18 +270,6 @@ All messages sent over the socket are UTF-8 JSON strings terminated by `\n`, wit
   ```json
   {
     "type": "MSG",
-    "nonce": "<base64_16B>",
-    "ciphertext": "<base64>",
-    "tag": "<base64_16B>",
-    "sha256": "<64_char_hex_digest>"
-  }
-  ```
-* **Encrypted File Chunk:**
-  ```json
-  {
-    "type": "FILE",
-    "filename": "document.pdf",
-    "is_eof": false,
     "nonce": "<base64_16B>",
     "ciphertext": "<base64>",
     "tag": "<base64_16B>",
