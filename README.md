@@ -12,7 +12,7 @@
 | **Public Key Cryptosystem** | **RSA-2048** (`PKCS1_OAEP`) | Asymmetric key wrapping to securely exchange ephemeral AES session keys over an untrusted network. |
 | **Cryptographic Hashing** | **SHA-256** & **PBKDF2-HMAC-SHA256** | Payload integrity digests (`SHA-256`) and salted password hashing / key derivation (`PBKDF2`). |
 | **Key Management** | CSPRNG + Encrypted Keystore | Generates fresh 16-byte AES session keys per connection and encrypts user private keys at rest. |
-| **Authentication** | Salted Password Challenge | Verifies user credentials against salted PBKDF2 digests before allowing session key exchange. |
+| **Authentication** | Encrypted Salted PBKDF2 Auth | Verifies user credentials against salted PBKDF2 digests inside the established AES session tunnel. |
 | **Internet Service Security** | Multithreaded TCP Socket Protocol | Secures a live multi-client TCP chat application using non-blocking worker queues. |
 
 ---
@@ -116,10 +116,10 @@ Secugraphy/
   * **What goes here:** Background `threading.Thread` workers (`EncryptionWorker` and `DecryptionWorker`) bridging plain `queue.Queue` buffers to encrypted `queue.Queue` buffers so network I/O never blocks on cryptography.
 
 * **`server.py` — Module 6: TCP Server**
-  * **What goes here:** Multi-client TCP socket server (`0.0.0.0:9000`). Unlocks `keys/server_priv.enc` at startup, authenticates connecting clients, unwraps each client's AES session key, spawns dedicated worker queues per client, and routes chat messages.
+  * **What goes here:** Multi-client TCP socket server (`127.0.0.1:9000`). Unlocks `keys/server_priv.enc` at startup, unwraps each client's AES session key, spawns dedicated worker queues per client, verifies encrypted login credentials, and broadcasts chat messages.
 
 * **`client.py` — Module 6: TCP Client**
-  * **What goes here:** Terminal application for users. Handles local registration/login, connects to `server.py`, performs the authentication and session key handshake, and runs concurrent threads for sending user messages and printing incoming decrypted messages.
+  * **What goes here:** Terminal application for users. Handles local registration/login, connects to `server.py`, establishes the ephemeral AES session key, sends encrypted authentication credentials, and runs concurrent threads for sending and printing chat messages.
 
 * **`keys/` (Runtime Keystore Directory)**
   * Holds `server_pub.pem`, `server_priv.enc`, `users.json`, and registered user key files (`<username>_pub.pem` and `<username>_priv.enc`).
@@ -156,7 +156,7 @@ Secugraphy enforces a **strict top-down acyclic dependency hierarchy**. Higher l
 | `key_manager.py` | `crypto_modules.block_cipher`, `crypto_modules.asymmetric`, `crypto_modules.hashing` | `auth.py`, `worker.py`, `server.py`, `client.py` |
 | `auth.py` | `crypto_modules.hashing`, `crypto_modules.asymmetric`, `crypto_modules.key_manager` | `worker.py`, `server.py`, `client.py` |
 | `worker.py` | `crypto_modules.block_cipher`, `crypto_modules.hashing` | `auth.py`, `key_manager.py`, `server.py`, `client.py` |
-| `server.py` | `crypto_modules.auth`, `crypto_modules.key_manager`, `worker` | `client.py` |
+| `server.py` | `crypto_modules.asymmetric`, `crypto_modules.auth`, `crypto_modules.key_manager`, `worker` | `client.py` |
 | `client.py` | `crypto_modules.auth`, `crypto_modules.key_manager`, `worker` | `server.py` |
 
 ### Import Syntax Example
@@ -188,27 +188,27 @@ auth.register_user()
          └──► block_cipher.encrypt_aes(derived_key, private_pem) ──► keys/<user>_priv.enc
 ```
 
-### Stage 2: Connection Handshake (Authentication + Session Key Exchange)
-Before any chat message is transmitted, `client.py` and `server.py` establish trust and share a secret session key over a newline-delimited JSON TCP stream:
+### Stage 2: Connection Handshake (Session Key Exchange + Encrypted Authentication)
+Before any chat message is transmitted, `client.py` and `server.py` establish an encrypted AES tunnel first and then authenticate the user inside that tunnel over a newline-delimited JSON TCP stream:
 
 ```text
   client.py                                                       server.py
      │                                                                │
      │ 1. TCP Connect ──────────────────────────────────────────────► │ (loads server_priv.enc)
      │                                                                │
-     │ 2. {"type": "AUTH", "user": "alice", "pass": "..."} ─────────► │
-     │                                                                ├──► auth.verify_user()
-     │ 3. ◄───────────────────────────────── {"type": "AUTH_OK"} ──── │
-     │                                                                │
      ├──► key_manager.generate_session_key() -> 16B AES key           │
      ├──► key_manager.wrap_session_key(aes_key, server_pub.pem)       │
      │                                                                │
-     │ 4. {"type": "KEY_EXCHANGE", "enc_key": "<base64>"} ──────────► │
+     │ 2. {"type": "KEY_EXCHANGE", "encrypted_key": "<base64>"} ────► │
      │                                                                ├──► key_manager.unwrap_session_key()
-     │ 5. ◄──────────────────────────────── {"type": "READY"} ─────── │      (using server_priv.pem)
+     │ 3. ◄──────────────────────────────── {"type": "READY"} ─────── │      (using server_priv.pem)
      │                                                                │
      ▼                                                                ▼
   [Starts EncryptionWorker & DecryptionWorker]                 [Starts EncryptionWorker & DecryptionWorker]
+     │                                                                │
+     │ 4. Encrypted MSG({"type": "AUTH", "username": ..., ...}) ────► │
+     │                                                                ├──► auth.verify_user()
+     │ 5. ◄────────────────────────────── {"type": "AUTH_OK"} ─────── │
 ```
 
 ### Stage 3: Multithreaded Runtime Data Pipeline (Message Transfer)
@@ -256,23 +256,41 @@ RECEIVER SIDE (e.g., server.py)                                      TCP Socket
 
 ## TCP Wire Packet Format
 
-All messages sent over the socket are UTF-8 JSON strings terminated by `\n`, with binary fields Base64-encoded:
+All messages sent over the socket are UTF-8 JSON strings terminated by `\n`, with binary fields Base64-encoded. Packets travel in the following wire order:
 
-* **Authentication Request:**
-  ```json
-  {"type": "AUTH", "username": "alice", "password": "user_password"}
-  ```
-* **Session Key Exchange:**
-  ```json
-  {"type": "KEY_EXCHANGE", "encrypted_key": "<base64_rsa_ciphertext>"}
-  ```
-* **Encrypted Chat Message:**
-  ```json
-  {
-    "type": "MSG",
-    "nonce": "<base64_16B>",
-    "ciphertext": "<base64>",
-    "tag": "<base64_16B>",
-    "sha256": "<64_char_hex_digest>"
-  }
-  ```
+1. **Session Key Exchange (Client $\rightarrow$ Server, RSA-OAEP Wrapped):**
+   ```json
+   {"type": "KEY_EXCHANGE", "encrypted_key": "<base64_rsa_ciphertext>"}
+   ```
+
+2. **Tunnel Ready Acknowledgment (Server $\rightarrow$ Client):**
+   ```json
+   {"type": "READY"}
+   ```
+
+3. **Encrypted Envelope (Bidirectional — Used for both `AUTH` and Chat Messages):**
+   ```json
+   {
+     "type": "MSG",
+     "nonce": "<base64_16B>",
+     "ciphertext": "<base64>",
+     "tag": "<base64_16B>",
+     "sha256": "<64_char_hex_digest>"
+   }
+   ```
+   * **Decrypted `ciphertext` during Step 3 (Authentication):**
+     ```json
+     {"type": "AUTH", "username": "alice", "password": "user_password"}
+     ```
+   * **Decrypted `ciphertext` during Step 4 (Live Chat):**
+     * Client $\rightarrow$ Server: raw UTF-8 message string (e.g., `"Hello everyone"`)
+     * Server $\rightarrow$ Clients: formatted UTF-8 broadcast string (e.g., `"[alice]: Hello everyone"`)
+
+4. **Authentication Result (Server $\rightarrow$ Client):**
+   ```json
+   {"type": "AUTH_OK"}
+   ```
+   *(Or on invalid credentials, immediately before closing the socket:)*
+   ```json
+   {"type": "AUTH_FAIL", "reason": "Invalid credentials"}
+   ```
