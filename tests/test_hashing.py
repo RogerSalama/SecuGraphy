@@ -1,7 +1,8 @@
 import hashlib
 import unittest
 
-from crypto_modules.hashing import PBKDF2_ITERATIONS, derive_key, sha256_digest, verify_sha256
+from crypto_modules.config import PBKDF2_ITERATIONS
+from crypto_modules.hashing import derive_key, sha256_digest, verify_sha256
 
 
 class TestSha256(unittest.TestCase):

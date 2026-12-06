@@ -3,6 +3,7 @@ import unittest
 from Crypto.Random import get_random_bytes
 
 from crypto_modules.block_cipher import decrypt_aes, encrypt_aes
+from crypto_modules.config import AES_NONCE_LEN, AES_TAG_LEN
 
 
 class TestBlockCipher(unittest.TestCase):
@@ -14,9 +15,10 @@ class TestBlockCipher(unittest.TestCase):
         self.assertEqual(decrypt_aes(self.key, *encrypt_aes(self.key, self.msg)), self.msg)
 
     def test_nonce_unique_per_message(self):
-        n1, c1, _ = encrypt_aes(self.key, self.msg)
+        n1, c1, t1 = encrypt_aes(self.key, self.msg)
         n2, c2, _ = encrypt_aes(self.key, self.msg)
-        self.assertEqual(len(n1), 16)
+        self.assertEqual(len(n1), AES_NONCE_LEN)
+        self.assertEqual(len(t1), AES_TAG_LEN)
         self.assertNotEqual(n1, n2)
         self.assertNotEqual(c1, c2)
 

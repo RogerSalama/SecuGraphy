@@ -3,6 +3,7 @@ import unittest
 from Crypto.Random import get_random_bytes
 
 from crypto_modules.asymmetric import decrypt_rsa, encrypt_rsa, generate_rsa_keypair
+from crypto_modules.config import RSA_KEY_BITS
 
 
 class TestAsymmetric(unittest.TestCase):
@@ -19,7 +20,7 @@ class TestAsymmetric(unittest.TestCase):
 
     def test_round_trip_session_key(self):
         ct = encrypt_rsa(self.pub, self.session_key)
-        self.assertEqual(len(ct), 256)  # 2048-bit modulus
+        self.assertEqual(len(ct), RSA_KEY_BITS // 8)  # ciphertext = modulus size
         self.assertEqual(decrypt_rsa(self.priv, ct), self.session_key)
 
     def test_randomized_encryption(self):
