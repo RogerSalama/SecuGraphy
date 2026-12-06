@@ -55,6 +55,7 @@ python client.py
 Secugraphy/
 ├── crypto_modules/              # Core cryptographic & security primitives (Modules 1–5)
 │   ├── __init__.py              # Marks crypto_modules as an importable Python package
+│   ├── config.py                # Shared crypto parameters (key/nonce/tag/salt sizes, RSA bits, PBKDF2 iterations)
 │   ├── block_cipher.py          # Module 1: AES-128 (EAX mode) encryption & decryption
 │   ├── asymmetric.py            # Module 2: RSA-2048 key generation, encryption & decryption
 │   ├── hashing.py               # Module 3: SHA-256 integrity digests & PBKDF2 key derivation
@@ -74,6 +75,9 @@ Secugraphy/
 
 * **`crypto_modules/__init__.py`**
   * Empty package initialization file ensuring consistent root-relative imports across Windows, Linux, and macOS.
+
+* **`crypto_modules/config.py` — Shared Parameters**
+  * **What goes here:** Constants only, no imports: `AES_KEY_LEN`, `AES_NONCE_LEN`, `AES_TAG_LEN`, `RSA_KEY_BITS`, `SALT_LEN`, `PBKDF2_ITERATIONS`. Every crypto module reads its sizes from here so values that must agree (e.g. AES key size = session key size = PBKDF2 output size) can never drift apart.
 
 * **`crypto_modules/block_cipher.py` — Module 1: Block Cipher**
   * **What goes here:** Stateless wrapper functions around `Crypto.Cipher.AES` using `AES.MODE_EAX`. Must instantiate a **new** `AES.new(key, AES.MODE_EAX)` object on every encryption call so each message gets a unique 16-byte nonce.
@@ -144,17 +148,21 @@ Secugraphy enforces a **strict top-down acyclic dependency hierarchy**. Higher l
   [Layer 0: Primitives]         crypto_modules/block_cipher.py
                                 crypto_modules/asymmetric.py
                                 crypto_modules/hashing.py
+                                     │
+                                     ▼
+  [Shared Constants]            crypto_modules/config.py   (no imports; any crypto module may import it)
 ```
 
 ### Allowed Import Matrix
 
 | File | May Import From | Forbidden Imports |
 | :--- | :--- | :--- |
-| `block_cipher.py` | `Crypto.Cipher.AES`, `Crypto.Random` | Any project file |
-| `asymmetric.py` | `Crypto.PublicKey.RSA`, `Crypto.Cipher.PKCS1_OAEP` | Any project file |
-| `hashing.py` | `Crypto.Hash.SHA256`, `Crypto.Protocol.KDF.PBKDF2`, `hmac` | Any project file |
-| `key_manager.py` | `crypto_modules.block_cipher`, `crypto_modules.asymmetric`, `crypto_modules.hashing` | `auth.py`, `worker.py`, `server.py`, `client.py` |
-| `auth.py` | `crypto_modules.hashing`, `crypto_modules.asymmetric`, `crypto_modules.key_manager` | `worker.py`, `server.py`, `client.py` |
+| `config.py` | Nothing | Any import |
+| `block_cipher.py` | `Crypto.Cipher.AES`, `Crypto.Random`, `crypto_modules.config` | Any other project file |
+| `asymmetric.py` | `Crypto.PublicKey.RSA`, `Crypto.Cipher.PKCS1_OAEP`, `Crypto.Hash.SHA256`, `crypto_modules.config` | Any other project file |
+| `hashing.py` | `Crypto.Hash.SHA256`, `Crypto.Protocol.KDF.PBKDF2`, `hmac`, `crypto_modules.config` | Any other project file |
+| `key_manager.py` | `crypto_modules.block_cipher`, `crypto_modules.asymmetric`, `crypto_modules.hashing`, `crypto_modules.config`, `Crypto.Random` | `auth.py`, `worker.py`, `server.py`, `client.py` |
+| `auth.py` | `crypto_modules.hashing`, `crypto_modules.asymmetric`, `crypto_modules.key_manager`, `crypto_modules.config` | `worker.py`, `server.py`, `client.py` |
 | `worker.py` | `crypto_modules.block_cipher`, `crypto_modules.hashing` | `auth.py`, `key_manager.py`, `server.py`, `client.py` |
 | `server.py` | `crypto_modules.asymmetric`, `crypto_modules.auth`, `crypto_modules.key_manager`, `worker` | `client.py` |
 | `client.py` | `crypto_modules.auth`, `crypto_modules.key_manager`, `worker` | `server.py` |
