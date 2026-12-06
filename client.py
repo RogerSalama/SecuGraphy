@@ -83,7 +83,7 @@ def main() -> None:
             except OSError:
                 break
 
-    threading.Thread(target=socket_sender, daemon=True).start()
+    threading.Thread(target=socket_sender, daemon=True).start()     
 
     # --- Step 3: Send Auth Credentials ---
     auth_payload = json.dumps({"type": "AUTH", "username": username, "password": password})
@@ -99,12 +99,48 @@ def main() -> None:
         sock.close()
         return
 
-    print(f"[SECURE CHANNEL READY] Connected as '{username}'.")
-    out_plain_q.put(None)
-    out_cipher_q.put(None)
-    in_cipher_q.put(None)
-    in_plain_q.put(None)
-    sock.close()
+    print(f"[SECURE CHANNEL READY] Connected as '{username}'. Type /quit to exit.\n")
+
+    def socket_receiver():
+        while True:
+            pkt = recv_json(sock_file)
+            if pkt is None:
+                print("\n[INFO] Server closed connection.")
+                break
+            if pkt.get("type") == "MSG":
+                in_cipher_q.put((
+                    base64.b64decode(pkt["nonce"]),
+                    base64.b64decode(pkt["ciphertext"]),
+                    base64.b64decode(pkt["tag"]),
+                    pkt["sha256"],
+                ))
+
+    def chat_printer():
+        while True:
+            msg_bytes = in_plain_q.get()
+            if msg_bytes is None:
+                break
+            print(f"\r{msg_bytes.decode('utf-8', errors='replace')}\n> ", end="", flush=True)
+
+    threading.Thread(target=socket_receiver, daemon=True).start()
+    threading.Thread(target=chat_printer, daemon=True).start()
+
+    # --- Step 4: Interactive Input Loop ---
+    try:
+        while True:
+            text = input("> ")
+            if text.strip() == "/quit":
+                break
+            if text.strip():
+                out_plain_q.put(text.encode("utf-8"))
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        out_plain_q.put(None)
+        out_cipher_q.put(None)
+        in_cipher_q.put(None)
+        in_plain_q.put(None)
+        sock.close()
 
 
 if __name__ == "__main__":

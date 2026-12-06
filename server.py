@@ -19,6 +19,10 @@ PORT = 9000
 SERVER_PRIV_PATH = "keys/server_priv.enc"
 SERVER_PUB_PATH = "keys/server_pub.pem"
 
+# Maps username -> outbound plaintext_queue
+active_clients: dict[str, queue.Queue] = {}
+clients_lock = threading.Lock()
+
 
 def send_json(sock: socket.socket, payload: dict) -> None:
     line = (json.dumps(payload) + "\n").encode("utf-8")
@@ -41,11 +45,19 @@ def bootstrap_server_keys(server_password: str) -> bytes:
         with open(SERVER_PUB_PATH, "wb") as f:
             f.write(pub_pem)
         save_encrypted_private_key(SERVER_PRIV_PATH, priv_pem, server_password)
-        return priv_pem
+        return priv_pem    
     try:
         return load_encrypted_private_key(SERVER_PRIV_PATH, server_password)
     except ValueError:
         raise SystemExit("[ERROR] Wrong server keystore password. Cannot unlock server_priv.enc.")
+
+
+def broadcast_message(sender: str, text: str) -> None:
+    formatted = f"[{sender}]: {text}".encode("utf-8")
+    with clients_lock:
+        for user, out_plain_q in active_clients.items():
+            if user != sender:
+                out_plain_q.put(formatted)
 
 
 def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> None:
@@ -96,9 +108,58 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
         send_json(conn, {"type": "AUTH_OK"})
         print(f"[CONNECT] '{username}' authenticated over encrypted channel from {addr}")
 
+        def socket_writer():
+            while True:
+                item = out_cipher_q.get()
+                if item is None:
+                    break
+                nonce, ciphertext, tag, digest = item
+                try:
+                    send_json(conn, {
+                        "type": "MSG",
+                        "nonce": base64.b64encode(nonce).decode("ascii"),
+                        "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+                        "tag": base64.b64encode(tag).decode("ascii"),
+                        "sha256": digest,
+                    })
+                except OSError:
+                    break
+
+        def plaintext_router():
+            while True:
+                raw_msg = in_plain_q.get()
+                if raw_msg is None:
+                    break
+                text = raw_msg.decode("utf-8", errors="replace")
+                print(f"[CHAT] {username}: {text}")
+                broadcast_message(username, text)
+
+        threading.Thread(target=socket_writer, daemon=True).start()
+        threading.Thread(target=plaintext_router, daemon=True).start()
+
+        with clients_lock:
+            active_clients[username] = out_plain_q
+
+        # --- Step 4: Main Inbound Socket Loop ---
+        while True:
+            pkt = recv_json(sock_file)
+            if pkt is None:
+                break
+            if pkt.get("type") == "MSG":
+                in_cipher_q.put((
+                    base64.b64decode(pkt["nonce"]),
+                    base64.b64decode(pkt["ciphertext"]),
+                    base64.b64decode(pkt["tag"]),
+                    pkt["sha256"],
+                ))
+
     except Exception as exc:
         print(f"[ERROR] Connection error for '{username or addr}': {exc}")
     finally:
+        if username:
+            with clients_lock:
+                active_clients.pop(username, None)
+            print(f"[DISCONNECT] '{username}' disconnected.")
         out_plain_q.put(None)
         out_cipher_q.put(None)
         in_cipher_q.put(None)
