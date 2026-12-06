@@ -3,7 +3,7 @@ import hmac
 from Crypto.Hash import SHA256
 from Crypto.Protocol.KDF import PBKDF2
 
-PBKDF2_ITERATIONS = 100_000
+from crypto_modules.config import AES_KEY_LEN, PBKDF2_ITERATIONS
 
 
 def sha256_digest(data: bytes) -> str:
@@ -19,7 +19,7 @@ def verify_sha256(data: bytes, expected_hex: str) -> bool:
     return hmac.compare_digest(sha256_digest(data).encode(), expected_hex.encode())
 
 
-def derive_key(password: str, salt: bytes, dk_len: int = 16) -> bytes:
+def derive_key(password: str, salt: bytes, dk_len: int = AES_KEY_LEN) -> bytes:
     """Derives a dk_len-byte key from a password with PBKDF2-HMAC-SHA256."""
     # Encode as UTF-8 ourselves: pycryptodome would use Latin-1 and fail on e.g. Arabic passwords.
     return PBKDF2(password.encode("utf-8"), salt, dkLen=dk_len,

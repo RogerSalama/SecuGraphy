@@ -2,8 +2,10 @@ from Crypto.Cipher import PKCS1_OAEP
 from Crypto.Hash import SHA256
 from Crypto.PublicKey import RSA
 
+from crypto_modules.config import RSA_KEY_BITS
 
-def generate_rsa_keypair(bits: int = 2048) -> tuple[bytes, bytes]:
+
+def generate_rsa_keypair(bits: int = RSA_KEY_BITS) -> tuple[bytes, bytes]:
     """Returns (private_pem, public_pem). The private PEM is unencrypted: key_manager protects it at rest."""
     key = RSA.generate(bits)
     return key.export_key(), key.publickey().export_key()
