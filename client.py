@@ -1,9 +1,12 @@
 import base64
 import json
+import queue
 import socket
+import threading
 
 from crypto_modules.auth import register_user
 from crypto_modules.key_manager import generate_session_key, wrap_session_key
+from worker import DecryptionWorker, EncryptionWorker
 
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 9000
@@ -54,7 +57,53 @@ def main() -> None:
         sock.close()
         return
 
-    print(f"[SECURE CHANNEL READY] Session key established for '{username}'.")
+    # --- Step 2: Start Encryption & Decryption Workers ---
+    out_plain_q: queue.Queue = queue.Queue()
+    out_cipher_q: queue.Queue = queue.Queue()
+    in_cipher_q: queue.Queue = queue.Queue()
+    in_plain_q: queue.Queue = queue.Queue()
+
+    EncryptionWorker(session_key, out_plain_q, out_cipher_q).start()
+    DecryptionWorker(session_key, in_cipher_q, in_plain_q).start()
+
+    def socket_sender():
+        while True:
+            item = out_cipher_q.get()
+            if item is None:
+                break
+            nonce, ciphertext, tag, digest = item
+            try:
+                send_json(sock, {
+                    "type": "MSG",
+                    "nonce": base64.b64encode(nonce).decode("ascii"),
+                    "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+                    "tag": base64.b64encode(tag).decode("ascii"),
+                    "sha256": digest,
+                })
+            except OSError:
+                break
+
+    threading.Thread(target=socket_sender, daemon=True).start()
+
+    # --- Step 3: Send Auth Credentials ---
+    auth_payload = json.dumps({"type": "AUTH", "username": username, "password": password})
+    out_plain_q.put(auth_payload.encode("utf-8"))
+
+    auth_resp = recv_json(sock_file)
+    if not auth_resp or auth_resp.get("type") != "AUTH_OK":
+        print(f"[ERROR] Authentication failed: {auth_resp}")
+        out_plain_q.put(None)
+        out_cipher_q.put(None)
+        in_cipher_q.put(None)
+        in_plain_q.put(None)
+        sock.close()
+        return
+
+    print(f"[SECURE CHANNEL READY] Connected as '{username}'.")
+    out_plain_q.put(None)
+    out_cipher_q.put(None)
+    in_cipher_q.put(None)
+    in_plain_q.put(None)
     sock.close()
 
 

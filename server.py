@@ -1,15 +1,18 @@
 import base64
 import json
 import os
+import queue
 import socket
 import threading
 
 from crypto_modules.asymmetric import generate_rsa_keypair
+from crypto_modules.auth import verify_user
 from crypto_modules.key_manager import (
     load_encrypted_private_key,
     save_encrypted_private_key,
     unwrap_session_key,
 )
+from worker import DecryptionWorker, EncryptionWorker
 
 HOST = "127.0.0.1"
 PORT = 9000
@@ -47,6 +50,11 @@ def bootstrap_server_keys(server_password: str) -> bytes:
 
 def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> None:
     sock_file = conn.makefile("rb")
+    username = None
+    out_plain_q: queue.Queue = queue.Queue()
+    out_cipher_q: queue.Queue = queue.Queue()
+    in_cipher_q: queue.Queue = queue.Queue()
+    in_plain_q: queue.Queue = queue.Queue()
 
     try:
         # --- Step 1: Session Key Exchange ---
@@ -58,9 +66,43 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
         session_key = unwrap_session_key(wrapped_key, server_priv_pem)
         send_json(conn, {"type": "READY"})
 
+        # --- Step 2: Start Crypto Workers & Socket Writer ---
+        enc_worker = EncryptionWorker(session_key, out_plain_q, out_cipher_q)
+        dec_worker = DecryptionWorker(session_key, in_cipher_q, in_plain_q)
+        enc_worker.start()
+        dec_worker.start()
+
+        # --- Step 3: Encrypted Authentication Handshake ---
+        enc_auth = recv_json(sock_file)
+        if not enc_auth or enc_auth.get("type") != "MSG":
+            return
+
+        in_cipher_q.put((
+            base64.b64decode(enc_auth["nonce"]),
+            base64.b64decode(enc_auth["ciphertext"]),
+            base64.b64decode(enc_auth["tag"]),
+            enc_auth["sha256"],
+        ))
+
+        auth_pkt = json.loads(in_plain_q.get(timeout=5).decode("utf-8"))
+        candidate_user = auth_pkt.get("username", "")
+        candidate_pass = auth_pkt.get("password", "")
+        if auth_pkt.get("type") != "AUTH" or not verify_user(candidate_user, candidate_pass):
+            send_json(conn, {"type": "AUTH_FAIL", "reason": "Invalid credentials"})
+            print(f"[AUTH] Rejected encrypted login from {addr} (user='{candidate_user}')")
+            return
+
+        username = candidate_user
+        send_json(conn, {"type": "AUTH_OK"})
+        print(f"[CONNECT] '{username}' authenticated over encrypted channel from {addr}")
+
     except Exception as exc:
-        print(f"[ERROR] Connection error for '{addr}': {exc}")
+        print(f"[ERROR] Connection error for '{username or addr}': {exc}")
     finally:
+        out_plain_q.put(None)
+        out_cipher_q.put(None)
+        in_cipher_q.put(None)
+        in_plain_q.put(None)
         conn.close()
 
 
