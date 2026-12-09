@@ -19,6 +19,7 @@ from protocol import (
     read_records,
     recv_json,
     send_json,
+    shutdown_socket,
     start_record_writer,
 )
 from worker import DecryptionWorker, EncryptionWorker
@@ -106,7 +107,8 @@ def main() -> None:
     in_plain_q: queue.Queue = queue.Queue()
 
     EncryptionWorker(session_key, out_plain_q, out_cipher_q).start()
-    DecryptionWorker(session_key, in_cipher_q, in_plain_q).start()
+    DecryptionWorker(session_key, in_cipher_q, in_plain_q,
+                     on_violation=lambda: shutdown_socket(sock)).start()
 
     start_record_writer(sock, out_cipher_q)
 

@@ -3,7 +3,8 @@
 Every packet is one line of JSON terminated by "\\n". Before the handshake
 finishes, packets are plaintext (HELLO, SERVER_HELLO). After it, every packet is
 a MSG record whose fields come from the EncryptionWorker:
-    {"type": "MSG", "nonce": b64, "ciphertext": b64, "tag": b64, "sha256": hex}
+    {"type": "MSG", "seq": int, "nonce": b64, "ciphertext": b64, "tag": b64}
+seq is authenticated by the EAX tag (worker.py); there is no plaintext hash.
 """
 import base64
 import json
@@ -72,17 +73,22 @@ def recv_json(sock_file) -> dict | None:
 
 def record_to_packet(item: tuple) -> dict:
     """Turns an EncryptionWorker output tuple into a MSG packet."""
-    nonce, ciphertext, tag, digest = item
-    return {"type": MSG, "nonce": b64e(nonce), "ciphertext": b64e(ciphertext),
-            "tag": b64e(tag), "sha256": digest}
+    seq, nonce, ciphertext, tag = item
+    return {"type": MSG, "seq": seq, "nonce": b64e(nonce), "ciphertext": b64e(ciphertext),
+            "tag": b64e(tag)}
 
 
 def packet_to_record(pkt: dict) -> tuple:
     """Turns a MSG packet into a DecryptionWorker input tuple. Raises ProtocolError if malformed."""
     try:
-        return (b64d(pkt["nonce"]), b64d(pkt["ciphertext"]), b64d(pkt["tag"]), pkt["sha256"])
+        seq = pkt["seq"]
+        record = (seq, b64d(pkt["nonce"]), b64d(pkt["ciphertext"]), b64d(pkt["tag"]))
     except KeyError as exc:
         raise ProtocolError(f"MSG packet missing field {exc}") from exc
+    # bool is a subclass of int in Python; reject it explicitly.
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+        raise ProtocolError(f"Bad sequence number: {seq!r}")
+    return record
 
 
 def encode_json(payload: dict) -> bytes:
@@ -98,6 +104,14 @@ def decode_json(raw: bytes) -> dict:
     if not isinstance(pkt, dict):
         raise ProtocolError("Expected JSON object.")
     return pkt
+
+
+def shutdown_socket(sock: socket.socket) -> None:
+    """Closes both directions so blocked readers wake up. Safe to call twice."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 def start_record_writer(sock: socket.socket, out_cipher_q: queue.Queue) -> threading.Thread:

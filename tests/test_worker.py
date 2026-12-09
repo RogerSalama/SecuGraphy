@@ -23,8 +23,8 @@ class TestWorkers(unittest.TestCase):
     def test_encryption_output_format(self):
         self._start_pipeline()
         self.plain_in.put(b"Hello everyone")
-        nonce, ct, tag, digest = self.cipher_q.get(timeout=TIMEOUT)
-        self.assertEqual((len(nonce), len(tag), len(digest)), (16, 16, 64))
+        seq, nonce, ct, tag = self.cipher_q.get(timeout=TIMEOUT)
+        self.assertEqual((seq, len(nonce), len(tag)), (0, 16, 16))
         self.assertNotIn(b"Hello", ct)
         self.plain_in.put(None)
         self.enc.join(TIMEOUT)
@@ -34,8 +34,9 @@ class TestWorkers(unittest.TestCase):
         self.plain_in.put(b"same")
         self.plain_in.put(b"same")
         a, b = self.cipher_q.get(timeout=TIMEOUT), self.cipher_q.get(timeout=TIMEOUT)
-        self.assertNotEqual(a[0], b[0])
-        self.assertNotEqual(a[1], b[1])
+        self.assertEqual((a[0], b[0]), (0, 1))  # sequence numbers count up
+        self.assertNotEqual(a[1], b[1])  # nonce
+        self.assertNotEqual(a[2], b[2])  # ciphertext
         self.plain_in.put(None)
 
     def test_end_to_end_round_trip_in_order(self):
@@ -63,8 +64,8 @@ class TestWorkers(unittest.TestCase):
         self.assertEqual(self.plain_out.get(timeout=TIMEOUT), b"hi")
         self.plain_in.put(None)
 
-    def _decrypt_items(self, items, key=None):
-        dec = DecryptionWorker(key or self.key, self.cipher_q, self.plain_out)
+    def _decrypt_items(self, items, key=None, on_violation=None):
+        dec = DecryptionWorker(key or self.key, self.cipher_q, self.plain_out, on_violation)
         dec.start()
         with redirect_stderr(StringIO()) as err:
             for it in items:
@@ -79,36 +80,71 @@ class TestWorkers(unittest.TestCase):
             out.append(x)
         return dec, out, err.getvalue()
 
-    def _encrypt_one(self, msg=b"attack at dawn"):
+    def _encrypt_many(self, msgs):
         self._start_pipeline()
-        self.plain_in.put(msg)
-        item = self.cipher_q.get(timeout=TIMEOUT)
+        for m in msgs:
+            self.plain_in.put(m)
+        items = [self.cipher_q.get(timeout=TIMEOUT) for _ in msgs]
         self.plain_in.put(None)
         self.enc.join(TIMEOUT)
         self.cipher_q.get(timeout=TIMEOUT)  # forwarded None
-        return item
+        return items
+
+    def _encrypt_one(self, msg=b"attack at dawn"):
+        return self._encrypt_many([msg])[0]
 
     def test_tampered_ciphertext_dropped(self):
-        nonce, ct, tag, digest = self._encrypt_one()
-        bad = (nonce, bytes([ct[0] ^ 1]) + ct[1:], tag, digest)
+        seq, nonce, ct, tag = self._encrypt_one()
+        bad = (seq, nonce, bytes([ct[0] ^ 1]) + ct[1:], tag)
         dec, out, err = self._decrypt_items([bad])
         self.assertEqual(out, [])
         self.assertEqual(dec.tamper_count, 1)
         self.assertIn("TAMPER ALERT", err)
 
     def test_tampered_tag_and_nonce_dropped(self):
-        nonce, ct, tag, digest = self._encrypt_one()
-        bad_tag = (nonce, ct, bytes(16), digest)
-        bad_nonce = (bytes(16), ct, tag, digest)
+        seq, nonce, ct, tag = self._encrypt_one()
+        bad_tag = (seq, nonce, ct, bytes(16))
+        bad_nonce = (seq, bytes(16), ct, tag)
         dec, out, _ = self._decrypt_items([bad_tag, bad_nonce])
         self.assertEqual((out, dec.tamper_count), ([], 2))
 
-    def test_digest_mismatch_dropped(self):
-        nonce, ct, tag, _ = self._encrypt_one()
+    def test_changed_sequence_number_fails_tag(self):
+        # seq is EAX associated data: rewriting it on the wire breaks the tag.
+        a, b = self._encrypt_many([b"first", b"second"])
+        relabelled = (0, b[1], b[2], b[3])
+        dec, out, err = self._decrypt_items([relabelled, a])
+        self.assertEqual(out, [b"first"])
+        self.assertEqual(dec.tamper_count, 1)
+        self.assertFalse(dec.sequence_violation)
+
+    def _assert_violation(self, items, expected_out):
+        closed = []
+        dec, out, err = self._decrypt_items(items, on_violation=lambda: closed.append(True))
+        self.assertEqual(out, expected_out)
+        self.assertTrue(dec.sequence_violation)
+        self.assertEqual(closed, [True])
+        self.assertIn("replayed, dropped or reordered", err)
+        self.assertFalse(dec.is_alive())
+
+    def test_replayed_record_closes_connection(self):
+        a, b = self._encrypt_many([b"one", b"two"])
+        self._assert_violation([a, b, b], [b"one", b"two"])
+
+    def test_dropped_record_closes_connection(self):
+        a, b, c = self._encrypt_many([b"one", b"two", b"three"])
+        self._assert_violation([a, c, b], [b"one"])
+
+    def test_reordered_records_close_connection(self):
+        a, b = self._encrypt_many([b"one", b"two"])
+        self._assert_violation([b, a], [])
+
+    def test_no_plaintext_hash_on_the_wire(self):
         from crypto_modules.hashing import sha256_digest
-        dec, out, err = self._decrypt_items([(nonce, ct, tag, sha256_digest(b"other"))])
-        self.assertEqual(out, [])
-        self.assertIn("SHA-256", err)
+        item = self._encrypt_one(b"password123")
+        self.assertEqual(len(item), 4)  # seq, nonce, ciphertext, tag: no digest field
+        digest = sha256_digest(b"password123")
+        self.assertNotIn(digest, repr(item))
+        self.assertNotIn(bytes.fromhex(digest), b"".join(item[1:]))
 
     def test_wrong_key_dropped(self):
         item = self._encrypt_one()

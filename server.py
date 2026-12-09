@@ -19,6 +19,7 @@ from protocol import (
     read_records,
     recv_json,
     send_json,
+    shutdown_socket,
     start_record_writer,
 )
 from worker import DecryptionWorker, EncryptionWorker
@@ -101,7 +102,8 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
 
         # --- Step 2: Start Crypto Workers & Socket Writer ---
         enc_worker = EncryptionWorker(session_key, out_plain_q, out_cipher_q)
-        dec_worker = DecryptionWorker(session_key, in_cipher_q, in_plain_q)
+        dec_worker = DecryptionWorker(session_key, in_cipher_q, in_plain_q,
+                                      on_violation=lambda: shutdown_socket(conn))
         enc_worker.start()
         dec_worker.start()
 

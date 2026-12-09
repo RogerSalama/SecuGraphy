@@ -40,6 +40,14 @@ class TestBlockCipher(unittest.TestCase):
         with self.assertRaises(ValueError):
             decrypt_aes(get_random_bytes(16), nonce, ct, tag)
 
+    def test_associated_data_must_match(self):
+        nonce, ct, tag = encrypt_aes(self.key, self.msg, aad=b"\x00" * 7 + b"\x05")
+        self.assertEqual(decrypt_aes(self.key, nonce, ct, tag, aad=b"\x00" * 7 + b"\x05"), self.msg)
+        with self.assertRaises(ValueError):
+            decrypt_aes(self.key, nonce, ct, tag, aad=b"\x00" * 7 + b"\x06")
+        with self.assertRaises(ValueError):
+            decrypt_aes(self.key, nonce, ct, tag)
+
 
 if __name__ == "__main__":
     unittest.main()

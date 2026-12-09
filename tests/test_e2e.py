@@ -9,7 +9,8 @@ from contextlib import redirect_stdout
 from io import StringIO
 
 import server
-from client import build_e2e_envelope, decrypt_e2e_envelope, recv_json, send_json
+from client import build_e2e_envelope, decrypt_e2e_envelope
+from protocol import packet_to_record, record_to_packet, recv_json, send_json
 from crypto_modules import auth
 from crypto_modules.asymmetric import generate_rsa_keypair
 from crypto_modules.key_manager import generate_session_key, wrap_session_key
@@ -61,15 +62,8 @@ class _TestClient:
             item = self.out_cipher_q.get()
             if item is None:
                 break
-            nonce, ciphertext, tag, digest = item
             try:
-                send_json(self.sock, {
-                    "type": "MSG",
-                    "nonce": base64.b64encode(nonce).decode("ascii"),
-                    "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
-                    "tag": base64.b64encode(tag).decode("ascii"),
-                    "sha256": digest,
-                })
+                send_json(self.sock, record_to_packet(item))
             except OSError:
                 break
 
@@ -82,12 +76,7 @@ class _TestClient:
             if pkt is None:
                 break
             if pkt.get("type") == "MSG":
-                self.in_cipher_q.put((
-                    base64.b64decode(pkt["nonce"]),
-                    base64.b64decode(pkt["ciphertext"]),
-                    base64.b64decode(pkt["tag"]),
-                    pkt["sha256"],
-                ))
+                self.in_cipher_q.put(packet_to_record(pkt))
 
     def _decoder(self) -> None:
         while True:
@@ -238,14 +227,7 @@ class TestEndToEndMessaging(unittest.TestCase):
             enc = EncryptionWorker(sk2, out_p, out_c)
             enc.start()
             out_p.put(json.dumps({"type": "AUTH", "username": "alice", "password": "pw-alice"}).encode("utf-8"))
-            nonce, ct, tag, digest = out_c.get(timeout=TIMEOUT)
-            send_json(sock2, {
-                "type": "MSG",
-                "nonce": base64.b64encode(nonce).decode("ascii"),
-                "ciphertext": base64.b64encode(ct).decode("ascii"),
-                "tag": base64.b64encode(tag).decode("ascii"),
-                "sha256": digest,
-            })
+            send_json(sock2, record_to_packet(out_c.get(timeout=TIMEOUT)))
             out_p.put(None)
             enc.join(TIMEOUT)
 
