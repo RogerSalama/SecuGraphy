@@ -6,3 +6,4 @@ keys/*
 !keys/.gitkeep
 server_data/
 client_data/
+docs/out/
