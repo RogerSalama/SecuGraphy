@@ -382,3 +382,120 @@ class TestEndToEndMessaging(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _RawSession:
+    """A logged-in connection driven by hand, so tests can capture, replay or
+    reflect individual wire lines. Uses the real handshake and record layer."""
+
+    def __init__(self, port: int, server_pub_pem: bytes, username: str, password: str):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
+        self.sock_file = self.sock.makefile("rb")
+        self.wire = _RecordingSocket(self.sock)
+        k_c2s, k_s2c, h = perform_handshake(self.wire, self.sock_file, server_pub_pem)
+        self._out_p, self._out_c = queue.Queue(), queue.Queue()
+        self._in_c, self._in_p = queue.Queue(), queue.Queue()
+        EncryptionWorker(k_c2s, self._out_p, self._out_c).start()
+        DecryptionWorker(k_s2c, self._in_c, self._in_p).start()
+        self.received_lines: list[bytes] = []
+        priv = auth.load_user_private_key(username, password)
+        self.send(build_auth(username, password, priv, h))
+        reply = self.read()
+        assert reply is not None and reply["type"] == "AUTH_OK", reply
+
+    def send(self, payload: dict) -> bytes:
+        """Encrypts and sends one control packet; returns the exact line sent."""
+        self._out_p.put(json.dumps(payload).encode("utf-8"))
+        send_json(self.wire, record_to_packet(self._out_c.get(timeout=TIMEOUT)))
+        return self.wire.sent[-1]
+
+    def send_line(self, line: bytes) -> None:
+        self.sock.sendall(line)
+
+    def read(self) -> dict | None:
+        """Reads and decrypts the next server record, keeping the raw line."""
+        line = self.sock_file.readline()
+        if not line:
+            return None
+        self.received_lines.append(line)
+        self._in_c.put(packet_to_record(json.loads(line)))
+        raw = self._in_p.get(timeout=TIMEOUT)
+        return json.loads(raw.decode("utf-8")) if raw is not None else None
+
+    def close(self) -> None:
+        self._out_p.put(None)
+        self._in_c.put(None)
+        self.sock_file.close()
+        self.sock.close()
+
+
+class TestRecordLayerOnLiveConnection(unittest.TestCase):
+    """Phase 1 record-layer attacks against a real server socket (fix plan, Phase 4)."""
+
+    # Same in-process server fixture as TestEndToEndMessaging, without rerunning its tests.
+    setUp = TestEndToEndMessaging.setUp
+    tearDown = TestEndToEndMessaging.tearDown
+    _accept_loop = TestEndToEndMessaging._accept_loop
+
+    def _session(self, username="alice", password="pw-alice") -> _RawSession:
+        s = _RawSession(self.port, self.server_pub_pem, username, password)
+        self.addCleanup(s.close)
+        return s
+
+    def _wait_logged_out(self, username: str) -> None:
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            with server.clients_lock:
+                if username not in server.active_clients:
+                    return
+            time.sleep(0.02)
+        self.fail(f"server did not drop '{username}'")
+
+    def _assert_server_closed(self, session: _RawSession) -> None:
+        try:
+            line = session.sock_file.readline()
+        except OSError:
+            line = b""
+        self.assertEqual(line, b"")
+
+    def test_replayed_record_in_live_session_closes_connection(self) -> None:
+        s = self._session()
+        list_line = s.send({"type": "LIST_USERS"})
+        self.assertEqual(s.read()["type"], "USERS")
+        with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+            s.send_line(list_line)  # same record again: authentic, but an old seq
+            self._assert_server_closed(s)
+            self._wait_logged_out("alice")
+        self.assertIn("TAMPER ALERT", err.getvalue())
+
+    def test_reflected_record_fails_authentication(self) -> None:
+        s = self._session()
+        # Client records so far: AUTH (seq 0). Server records: AUTH_OK (seq 0).
+        s.send({"type": "LIST_USERS"})  # client seq 1 -> server reply seq 1
+        s.read()
+        s.send({"type": "LIST_USERS"})  # client seq 2 -> server reply seq 2
+        s.read()
+        # The server's seq-2 record has exactly the seq the server expects next from
+        # the client, so only the separate per-direction key stops it.
+        reflected = s.received_lines[-1]
+        self.assertEqual(json.loads(reflected)["seq"], 2)
+        with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+            s.send_line(reflected)
+            self._assert_server_closed(s)
+            self._wait_logged_out("alice")
+        self.assertIn("AES-EAX authentication failed", err.getvalue())
+
+    def test_wire_carries_no_plaintext_hash(self) -> None:
+        s = self._session()
+        msg = {"type": "LIST_USERS"}
+        first = json.loads(s.send(msg))
+        s.read()
+        second = json.loads(s.send(msg))
+        s.read()
+        auth_line = s.wire.sent[1]  # [0] is HELLO, [1] is AUTH
+        for pkt in (json.loads(auth_line), first, second):
+            self.assertEqual(set(pkt), {"type", "seq", "nonce", "ciphertext", "tag"})
+        # The same plaintext twice gives unrelated records: nothing depends only on it.
+        for field in ("nonce", "ciphertext", "tag"):
+            self.assertNotEqual(first[field], second[field])
+        self.assertNotIn(b"pw-alice", b"".join(s.wire.sent))

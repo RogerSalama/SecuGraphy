@@ -8,19 +8,21 @@
 
 | Security Requirement | Algorithm / Mechanism | Purpose in Secugraphy |
 | :--- | :--- | :--- |
-| **Symmetric Block Cipher** | **AES-128** (`MODE_EAX`) | Fast bulk encryption and authenticated integrity tags for chat messages and stored private keys. |
-| **Public Key Cryptosystem** | **RSA-2048** (`PKCS1_OAEP`) | Asymmetric key wrapping to securely exchange ephemeral AES session keys over an untrusted network. |
-| **Cryptographic Hashing** | **SHA-256** & **PBKDF2-HMAC-SHA256** | Payload integrity digests (`SHA-256`) and salted password hashing / key derivation (`PBKDF2`). |
-| **Key Management** | CSPRNG + Encrypted Keystore | Generates fresh 16-byte AES session keys per connection and encrypts user private keys at rest. |
-| **Authentication** | Encrypted Salted PBKDF2 Auth | Verifies user credentials against salted PBKDF2 digests inside the established AES session tunnel. |
-| **Internet Service Security** | Multithreaded TCP Socket Protocol | Secures a live multi-client TCP chat application using non-blocking worker queues. |
+| **Symmetric Block Cipher** | **AES-128** (`MODE_EAX`) | Encrypts and authenticates every channel record (with its sequence number as associated data), every end-to-end message and every stored private key. |
+| **Public Key Cryptosystem** | **RSA-2048** (OAEP and PSS), **ECDH P-256** | RSA-PSS signs the handshake; ephemeral ECDH agrees on fresh channel keys per connection; RSA-OAEP wraps each end-to-end message key for its recipient. |
+| **Cryptographic Hashing** | **SHA-256**, **HKDF-SHA256**, **PBKDF2-HMAC-SHA256** | Handshake transcript hash and signatures, channel key derivation, salted password hashing (600,000 rounds). |
+| **Key Management** | Encrypted keystore, ephemeral keys | Private keys encrypted at rest under a password-derived key; separate client-to-server and server-to-client keys per connection, discarded at disconnect. |
+| **Authentication** | Signed ECDH handshake + password | The server proves its identity with its RSA key; the user proves both the password and possession of their private key. |
+| **Internet Service Security** | Multithreaded TCP server | Multi-client chat over TCP with worker-thread encryption, replay detection, and limits on line size, idle time, connections and login attempts. |
+
+The design follows the station-to-station pattern (signed Diffie-Hellman), so a recording of a session stays unreadable even if a long-term RSA key is stolen later (forward secrecy). There is no certificate authority; see `docs/SecuGraphy-fix-plan.md` for how pinned keys and server-signed key records replace one (Phases 2 and 3).
 
 ---
 
 ## Quick Start
 
 ### 1. Environment Setup
-Always run commands from the root `Secugraphy/` directory:
+Requires **Python 3.10 or newer** (the code uses `X | None` type hints) and **PyCryptodome 3.21 or newer** (for `Crypto.Protocol.DH.key_agreement`). Always run commands from the root `Secugraphy/` directory:
 
 ```bash
 # Create and activate a virtual environment
@@ -41,11 +43,16 @@ Open two separate terminals inside `Secugraphy/`:
 
 ```bash
 # Terminal 1: Start the secure server
-python server.py
+python server.py                      # or: python server.py --host 0.0.0.0 --port 9000
 
 # Terminal 2+: Start clients (register or log in)
-python client.py
+python client.py                      # or: python client.py --host <server-ip> --port 9000
+
+# Run all tests
+python test_suite.py
 ```
+
+Passwords are read without echo and must be at least 8 characters. If you have `keys/` files from before the 600,000-round PBKDF2 change, delete `keys/` and register again.
 
 Once connected, each client unlocks its own RSA-2048 private key (`keys/<username>_priv.enc`) and communicates using 1-to-1 end-to-end encryption (the server acts as a blind relay and cannot decrypt messages):
 - `/users` — list online users
@@ -64,14 +71,20 @@ Secugraphy/
 │   ├── config.py                # Shared crypto parameters (key/nonce/tag/salt sizes, RSA bits, PBKDF2 iterations)
 │   ├── block_cipher.py          # Module 1: AES-128 (EAX mode) encryption & decryption
 │   ├── asymmetric.py            # Module 2: RSA-2048 key generation, encryption & decryption
-│   ├── hashing.py               # Module 3: SHA-256 integrity digests & PBKDF2 key derivation
-│   ├── key_manager.py           # Module 4: Session key generation, RSA wrapping & disk keystore
+│   ├── hashing.py               # Module 3: SHA-256 digests & PBKDF2 key derivation
+│   ├── signatures.py            # Module 2b: RSA-PSS signatures (SHA-256)
+│   ├── key_exchange.py          # Module 4b: Ephemeral ECDH P-256 + HKDF-SHA256 channel keys
+│   ├── key_manager.py           # Module 4: Message-key wrapping & password-protected disk keystore
 │   └── auth.py                  # Module 5: Salted password registration & user authentication
 ├── keys/                        # Local keystore: users.json, public keys (*_pub.pem), encrypted private keys (*_priv.enc)
-├── worker.py                    # Multithreaded EncryptionWorker & DecryptionWorker queue pipeline
+├── protocol.py                  # Shared wire format: JSON lines, MSG records, size limit, message types
+├── worker.py                    # Multithreaded EncryptionWorker & DecryptionWorker (record layer with sequence numbers)
 ├── server.py                    # Module 6 (Host): Multi-client TCP server, handshake handler & message router
 ├── client.py                    # Module 6 (Client): Interactive CLI for encrypted TCP chat
-├── requirements.txt             # Python dependencies (pycryptodome)
+├── tests/                       # Unit tests per module + integration tests over real sockets (test_e2e.py)
+├── docs/                        # SRS, report sources, figures, fix plan and security review
+├── test_suite.py                # Runs every tests/test_*.py
+├── requirements.txt             # Python dependencies (pycryptodome>=3.21)
 └── README.md                    # Project architecture, import rules, and data-flow documentation
 ```
 
@@ -105,6 +118,19 @@ Secugraphy/
     * `verify_sha256(data: bytes, expected_hex: str) -> bool`: Performs a constant-time digest check using `hmac.compare_digest`.
     * `derive_key(password: str, salt: bytes, dk_len: int = 16) -> bytes`: Derives a 16-byte AES key from a user password and random salt (`600,000` PBKDF2-HMAC-SHA256 iterations).
 
+* **`crypto_modules/signatures.py` — Module 2b: Digital Signatures**
+  * **What goes here:** RSA-PSS over SHA-256 using `Crypto.Signature.pss`.
+  * **Key Functions:**
+    * `sign_pss(private_pem: bytes, data: bytes) -> bytes`: Returns a 256-byte signature for RSA-2048.
+    * `verify_pss(public_pem: bytes, data: bytes, signature: bytes) -> bool`: Never raises on bad input, since signatures come from the network.
+
+* **`crypto_modules/key_exchange.py` — Module 4b: Ephemeral Key Agreement**
+  * **What goes here:** Per-connection ECDH on P-256 and HKDF-SHA256.
+  * **Key Functions:**
+    * `new_ephemeral() -> (EccKey, bytes)` and `new_nonce() -> bytes` (16 bytes).
+    * `transcript_hash(client_eph, client_nonce, server_eph, server_nonce) -> bytes`: SHA-256 over `"secugraphy-v2"` and the four length-prefixed values; this is what both sides sign.
+    * `derive_session_keys(eph_priv, peer_eph_der, client_nonce, server_nonce, transcript) -> (k_c2s, k_s2c)`: ECDH, then HKDF with salt `client_nonce || server_nonce` and the transcript hash as context.
+
 * **`crypto_modules/key_manager.py` — Module 4: Key Management**
   * **What goes here:** Manages the full cryptographic key lifecycle: generating ephemeral session keys, wrapping them for network transport, and protecting private keys at rest on disk.
   * **Key Functions:**
@@ -122,14 +148,17 @@ Secugraphy/
 
 #### Root Application & Pipeline Layer
 
-* **`worker.py` — Multithreaded Cryptographic Workers**
-  * **What goes here:** Background `threading.Thread` workers (`EncryptionWorker` and `DecryptionWorker`) bridging plain `queue.Queue` buffers to encrypted `queue.Queue` buffers so network I/O never blocks on cryptography.
+* **`protocol.py` — Shared Wire Format**
+  * **What goes here:** `send_json`/`recv_json` (one JSON object per line, lines over `MAX_LINE` = 64 KiB raise `ProtocolError`), `record_to_packet`/`packet_to_record`, the record writer and reader threads, message-type constants and `CLIENT_SIG_LABEL`. Used by both `server.py` and `client.py`.
+
+* **`worker.py` — Multithreaded Cryptographic Workers (Record Layer)**
+  * **What goes here:** `EncryptionWorker` and `DecryptionWorker` threads bridging plaintext and ciphertext queues. Each record carries a sequence number authenticated as EAX associated data; the receiver requires exactly `last + 1`. On a live connection a failed tag or a wrong sequence number closes the connection (`on_violation`).
 
 * **`server.py` — Module 6: TCP Server**
-  * **What goes here:** Multi-client TCP socket server (`127.0.0.1:9000`). Unlocks `keys/server_priv.enc` at startup, unwraps each client's AES session key, spawns dedicated worker queues per client, verifies encrypted login credentials, and broadcasts chat messages.
+  * **What goes here:** Multi-client TCP server (`--host`, `--port`, default `127.0.0.1:9000`). Unlocks `keys/server_priv.enc`, runs the server side of the signed ECDH handshake, checks the password and the user's signature, relays end-to-end envelopes without decrypting them, and enforces the limits: 10-second authentication timeout, 50 concurrent connections, 30-second lockout after 5 failed logins.
 
 * **`client.py` — Module 6: TCP Client**
-  * **What goes here:** Terminal application for users. Handles local registration/login, connects to `server.py`, establishes the ephemeral AES session key, sends encrypted authentication credentials, and runs concurrent threads for sending and printing chat messages.
+  * **What goes here:** Terminal application. Registers users locally, runs the client side of the signed handshake (`perform_handshake`), signs the login (`build_auth`), and builds and opens end-to-end envelopes.
 
 * **`keys/` (Runtime Keystore Directory)**
   * Holds `server_pub.pem`, `server_priv.enc`, `users.json`, and registered user key files (`<username>_pub.pem` and `<username>_priv.enc`).
@@ -141,18 +170,20 @@ Secugraphy/
 Secugraphy enforces a **strict top-down acyclic dependency hierarchy**. Higher layers import from lower layers; lower layers **never** import from higher layers. All imports must be **root-relative** from `Secugraphy/`.
 
 ```text
-  [Layer 3: Application]         server.py              client.py
-                                     │   \              /   │
-                                     │    ▼            ▼    │
-  [Layer 2: Pipeline]                │      worker.py       │
-                                     │          │           │
-                                     ▼          │           ▼
-  [Layer 1: Security Control]   crypto_modules/auth.py      │
+  [Layer 3: Application]         server.py      client.py      protocol.py (no project imports)
+                                     │   \          /   │
+                                     │    ▼        ▼    │
+  [Layer 2: Pipeline]                │    worker.py     │
+                                     │        │         │
+                                     ▼        │         ▼
+  [Layer 1: Security Control]   crypto_modules/auth.py
                                 crypto_modules/key_manager.py
-                                     │          │           │
-                                     ▼          ▼           ▼
+                                crypto_modules/key_exchange.py
+                                     │        │         │
+                                     ▼        ▼         ▼
   [Layer 0: Primitives]         crypto_modules/block_cipher.py
                                 crypto_modules/asymmetric.py
+                                crypto_modules/signatures.py
                                 crypto_modules/hashing.py
                                      │
                                      ▼
@@ -166,19 +197,22 @@ Secugraphy enforces a **strict top-down acyclic dependency hierarchy**. Higher l
 | `config.py` | Nothing | Any import |
 | `block_cipher.py` | `Crypto.Cipher.AES`, `Crypto.Random`, `crypto_modules.config` | Any other project file |
 | `asymmetric.py` | `Crypto.PublicKey.RSA`, `Crypto.Cipher.PKCS1_OAEP`, `Crypto.Hash.SHA256`, `crypto_modules.config` | Any other project file |
+| `signatures.py` | `Crypto.PublicKey.RSA`, `Crypto.Signature.pss`, `Crypto.Hash.SHA256` | Any other project file |
 | `hashing.py` | `Crypto.Hash.SHA256`, `Crypto.Protocol.KDF.PBKDF2`, `hmac`, `crypto_modules.config` | Any other project file |
+| `key_exchange.py` | `Crypto.PublicKey.ECC`, `Crypto.Protocol.DH`, `Crypto.Protocol.KDF.HKDF`, `Crypto.Hash.SHA256`, `Crypto.Random`, `crypto_modules.config` | `auth.py`, `worker.py`, `protocol.py`, `server.py`, `client.py` |
 | `key_manager.py` | `crypto_modules.block_cipher`, `crypto_modules.asymmetric`, `crypto_modules.hashing`, `crypto_modules.config`, `Crypto.Random` | `auth.py`, `worker.py`, `server.py`, `client.py` |
 | `auth.py` | `crypto_modules.hashing`, `crypto_modules.asymmetric`, `crypto_modules.key_manager`, `crypto_modules.config` | `worker.py`, `server.py`, `client.py` |
-| `worker.py` | `crypto_modules.block_cipher`, `crypto_modules.hashing` | `auth.py`, `key_manager.py`, `server.py`, `client.py` |
-| `server.py` | `crypto_modules.asymmetric`, `crypto_modules.auth`, `crypto_modules.key_manager`, `worker` | `client.py` |
-| `client.py` | `crypto_modules.auth`, `crypto_modules.key_manager`, `worker` | `server.py` |
+| `protocol.py` | Standard library only | Any project file |
+| `worker.py` | `crypto_modules.block_cipher` | `auth.py`, `key_manager.py`, `server.py`, `client.py` |
+| `server.py` | `crypto_modules.*`, `protocol`, `worker` | `client.py` |
+| `client.py` | `crypto_modules.*`, `protocol`, `worker` | `server.py` |
 
 ### Import Syntax Example
 Inside any file (including files inside `crypto_modules/`), always write:
 ```python
 # Correct (root-relative)
 from crypto_modules.block_cipher import encrypt_aes, decrypt_aes
-from crypto_modules.hashing import sha256_digest, derive_key
+from crypto_modules.signatures import sign_pss, verify_pss
 from worker import EncryptionWorker, DecryptionWorker
 
 # Incorrect (relative imports break when running scripts directly)
@@ -202,109 +236,59 @@ auth.register_user()
          └──► block_cipher.encrypt_aes(derived_key, private_pem) ──► keys/<user>_priv.enc
 ```
 
-### Stage 2: Connection Handshake (Session Key Exchange + Encrypted Authentication)
-Before any chat message is transmitted, `client.py` and `server.py` establish an encrypted AES tunnel first and then authenticate the user inside that tunnel over a newline-delimited JSON TCP stream:
+### Stage 2: Signed ECDH Handshake and Login
+Every connection starts with a station-to-station handshake (see `docs/figures/handshake.png`). `h` is the SHA-256 transcript hash from `key_exchange.transcript_hash`.
 
 ```text
-  client.py                                                       server.py
-     │                                                                │
-     │ 1. TCP Connect ──────────────────────────────────────────────► │ (loads server_priv.enc)
-     │                                                                │
-     ├──► key_manager.generate_session_key() -> 16B AES key           │
-     ├──► key_manager.wrap_session_key(aes_key, server_pub.pem)       │
-     │                                                                │
-     │ 2. {"type": "KEY_EXCHANGE", "encrypted_key": "<base64>"} ────► │
-     │                                                                ├──► key_manager.unwrap_session_key()
-     │ 3. ◄──────────────────────────────── {"type": "READY"} ─────── │      (using server_priv.pem)
-     │                                                                │
-     ▼                                                                ▼
-  [Starts EncryptionWorker & DecryptionWorker]                 [Starts EncryptionWorker & DecryptionWorker]
-     │                                                                │
-     │ 4. Encrypted MSG({"type": "AUTH", "username": ..., ...}) ────► │
-     │                                                                ├──► auth.verify_user()
-     │ 5. ◄────────────────────────────── {"type": "AUTH_OK"} ─────── │
+  client.py                                                         server.py
+     │ 1. HELLO {client_eph (P-256), client_nonce}  ───────────────────► │
+     │ ◄─────────── 2. SERVER_HELLO {server_eph, server_nonce, server_sig} │  server_sig = RSA-PSS(server key, h)
+     ├──► 3. verify server_sig with keys/server_pub.pem (stop on failure)
+     ├──► 4. both sides: ECDH + HKDF-SHA256 -> k_c2s, k_s2c; ephemeral private keys discarded
+     │ 5. MSG[k_c2s] AUTH {username, password, client_sig} ──────────────► │  client_sig = RSA-PSS(user key, h || "client")
+     │                                                                   ├──► 6. PBKDF2 password check + verify client_sig
+     │ ◄──────────────────────────────── 7. MSG[k_s2c] AUTH_OK / AUTH_FAIL │
 ```
 
-### Stage 3: Multithreaded Runtime Data Pipeline (Message Transfer)
-Once `READY` is received, both `client.py` and `server.py` pass the identical 16-byte `session_key` into their local `EncryptionWorker` and `DecryptionWorker` threads (`worker.py`).
+A replayed `HELLO` and `AUTH` meet a fresh `server_eph`, so the derived keys differ and the old `AUTH` record fails its EAX tag.
+
+### Stage 3: Multithreaded Record Layer
+After the handshake, each side runs an `EncryptionWorker` with its sending key and a `DecryptionWorker` with its receiving key (client: `k_c2s` / `k_s2c`; server the other way round).
 
 ```text
-SENDER SIDE (e.g., client.py)
-  [CLI Message Input]
-         │  raw bytes
-         ▼
-  (outbound_plaintext_q)
-         │
-         ▼
-  [worker.EncryptionWorker]
-     ├──► hashing.sha256_digest(plaintext)          -> hex digest
-     └──► block_cipher.encrypt_aes(key, plaintext)  -> (nonce, ciphertext, tag)
-         │
-         ▼
-  (outbound_ciphertext_q)
-         │  (nonce, ciphertext, tag, digest)
-         ▼
-  [Socket Sender Thread] ──► Base64-encode fields into JSON line ──► TCP Socket
-                                                                         │
-  ═══════════════════════════════════════════════════════════════════════╪═══ (Network)
-                                                                         ▼
-RECEIVER SIDE (e.g., server.py)                                      TCP Socket
-  [Socket Listener Thread] ◄── Read JSON line & Base64-decode fields ────┘
-         │  (nonce, ciphertext, tag, digest)
-         ▼
-  (inbound_ciphertext_q)
-         │
-         ▼
-  [worker.DecryptionWorker]
-     ├──► block_cipher.decrypt_aes(key, nonce, ciphertext, tag) -> verifies AEAD tag
-     └──► hashing.verify_sha256(plaintext, digest)              -> verifies SHA-256
-         │  verified plaintext bytes (or drops packet on tamper alert)
-         ▼
-  (inbound_plaintext_q)
-         │
-         ▼
-  [Terminal Chat Display]
+SENDER                                                   RECEIVER
+  plaintext bytes -> (plaintext_q)                        TCP line -> protocol.packet_to_record
+  EncryptionWorker:                                       DecryptionWorker:
+    seq = next_seq; next_seq += 1                           decrypt_aes(key, nonce, ct, tag, aad=seq)  -> tamper alert on failure
+    encrypt_aes(key, plaintext, aad=seq)                    require seq == expected_seq                -> close on replay/drop/reorder
+  (ciphertext_q) -> protocol.record_to_packet -> TCP      (plaintext_q) -> router / display
 ```
+
+### Stage 4: End-to-End Messages
+Inside the channel, a direct message is an `E2E_MSG` envelope: a fresh AES key encrypts the text and is wrapped with the recipient's RSA public key (fetched with `GET_PUBKEY`). The server forwards it unchanged and cannot read it. Phases 2 and 3 add server-signed key records, key pinning and RSA-PSS sender signatures (see `docs/SecuGraphy-fix-plan.md`).
 
 ---
 
 ## TCP Wire Packet Format
 
-All messages sent over the socket are UTF-8 JSON strings terminated by `\n`, with binary fields Base64-encoded. Packets travel in the following wire order:
+All packets are UTF-8 JSON objects terminated by `\n`, at most 64 KiB, with binary fields base64-encoded.
 
-1. **Session Key Exchange (Client $\rightarrow$ Server, RSA-OAEP Wrapped):**
+1. **Client hello (plaintext):**
    ```json
-   {"type": "KEY_EXCHANGE", "encrypted_key": "<base64_rsa_ciphertext>"}
+   {"type": "HELLO", "client_eph": "<b64 DER P-256 public key>", "client_nonce": "<b64 16 bytes>"}
    ```
+2. **Server hello (plaintext, signed):**
+   ```json
+   {"type": "SERVER_HELLO", "server_eph": "<b64>", "server_nonce": "<b64>", "server_sig": "<b64 RSA-PSS>"}
+   ```
+3. **Record (every later packet, both directions):**
+   ```json
+   {"type": "MSG", "seq": 0, "nonce": "<b64 16B>", "ciphertext": "<b64>", "tag": "<b64 16B>"}
+   ```
+   There is no plaintext hash field: the EAX tag authenticates the record and its `seq`.
+4. **Decrypted record contents:** `AUTH {username, password, client_sig}`, `AUTH_OK`, `AUTH_FAIL {reason}`, `LIST_USERS`, `USERS {users}`, `GET_PUBKEY {username}`, `PUBKEY {username, public_pem}`, `E2E_MSG {to, from, wrapped_key, nonce, ciphertext, tag}`, `ERROR {reason}`.
 
-2. **Tunnel Ready Acknowledgment (Server $\rightarrow$ Client):**
-   ```json
-   {"type": "READY"}
-   ```
+## What the server can still see
 
-3. **Encrypted Envelope (Bidirectional — Used for both `AUTH` and Chat Messages):**
-   ```json
-   {
-     "type": "MSG",
-     "nonce": "<base64_16B>",
-     "ciphertext": "<base64>",
-     "tag": "<base64_16B>",
-     "sha256": "<64_char_hex_digest>"
-   }
-   ```
-   * **Decrypted `ciphertext` during Step 3 (Authentication):**
-     ```json
-     {"type": "AUTH", "username": "alice", "password": "user_password"}
-     ```
-   * **Decrypted `ciphertext` during Step 4 (Live Chat):**
-     * Client $\rightarrow$ Server: raw UTF-8 message string (e.g., `"Hello everyone"`)
-     * Server $\rightarrow$ Clients: formatted UTF-8 broadcast string (e.g., `"[alice]: Hello everyone"`)
+The server cannot read message text, but it does see metadata: who is online, who sends to whom, when, and how large each message is. It also runs the key directory, so until Phase 2 adds key pinning and fingerprint checks, users must trust it to hand out the right public keys.
 
-4. **Authentication Result (Server $\rightarrow$ Client):**
-   ```json
-   {"type": "AUTH_OK"}
-   ```
-   *(Or on invalid credentials, immediately before closing the socket:)*
-   ```json
-   {"type": "AUTH_FAIL", "reason": "Invalid credentials"}
-   ```
