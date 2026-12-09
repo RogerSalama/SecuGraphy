@@ -26,7 +26,10 @@ import threading
 from crypto_modules.asymmetric import generate_rsa_keypair
 from crypto_modules.config import SALT_LEN
 from crypto_modules.hashing import derive_key
-from crypto_modules.key_manager import save_encrypted_private_key
+from crypto_modules.key_manager import (
+    load_encrypted_private_key,
+    save_encrypted_private_key,
+)
 
 # Read at call time (not import time) so tests can point it at a temporary folder.
 KEYS_DIR = "keys"
@@ -150,3 +153,22 @@ def verify_user(username: str, password: str) -> bool:
 
     candidate_hash = derive_key(password, salt, dk_len=len(stored_hash))
     return hmac.compare_digest(candidate_hash, stored_hash)
+
+
+def load_public_key(username: str) -> bytes:
+    """Reads and returns keys/<username>_pub.pem for a valid registered username."""
+    if not is_valid_username(username):
+        raise ValueError(f"Invalid username: '{username}'.")
+    path = os.path.join(KEYS_DIR, f"{username}_pub.pem")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Public key not found for user '{username}'.")
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def load_user_private_key(username: str, password: str) -> bytes:
+    """Unlocks and returns keys/<username>_priv.enc using the user's password."""
+    if not is_valid_username(username):
+        raise ValueError(f"Invalid username: '{username}'.")
+    path = os.path.join(KEYS_DIR, f"{username}_priv.enc")
+    return load_encrypted_private_key(path, password)

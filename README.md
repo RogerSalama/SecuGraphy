@@ -43,9 +43,15 @@ Open two separate terminals inside `Secugraphy/`:
 # Terminal 1: Start the secure server
 python server.py
 
-# Terminal 2: Start a client (register or log in)
+# Terminal 2+: Start clients (register or log in)
 python client.py
 ```
+
+Once connected, each client unlocks its own RSA-2048 private key (`keys/<username>_priv.enc`) and communicates using 1-to-1 end-to-end encryption (the server acts as a blind relay and cannot decrypt messages):
+- `/users` — list online users
+- `/to <username>` — set active recipient for subsequent messages
+- `@<username> <message>` — send a direct E2E-encrypted message to `<username>`
+- `/quit` — disconnect
 
 ---
 

@@ -6,7 +6,7 @@ import socket
 import threading
 
 from crypto_modules.asymmetric import generate_rsa_keypair
-from crypto_modules.auth import verify_user
+from crypto_modules.auth import load_public_key, verify_user
 from crypto_modules.key_manager import (
     load_encrypted_private_key,
     save_encrypted_private_key,
@@ -52,12 +52,36 @@ def bootstrap_server_keys(server_password: str) -> bytes:
         raise SystemExit("[ERROR] Wrong server keystore password. Cannot unlock server_priv.enc.")
 
 
-def broadcast_message(sender: str, text: str) -> None:
-    formatted = f"[{sender}]: {text}".encode("utf-8")
+def enqueue_json(out_plain_q: queue.Queue, payload: dict) -> None:
+    """Serializes a control or relay packet for transport encryption."""
+    out_plain_q.put(json.dumps(payload).encode("utf-8"))
+
+
+def relay_e2e_message(sender: str, pkt: dict, sender_out_q: queue.Queue) -> None:
+    """Relays an E2E-encrypted envelope to the target user without decrypting it."""
+    target = pkt.get("to")
+    required = ("wrapped_key", "nonce", "ciphertext", "tag")
+    if not isinstance(target, str) or not all(isinstance(pkt.get(k), str) for k in required):
+        enqueue_json(sender_out_q, {"type": "ERROR", "reason": "Malformed E2E_MSG packet."})
+        return
+
     with clients_lock:
-        for user, out_plain_q in active_clients.items():
-            if user != sender:
-                out_plain_q.put(formatted)
+        target_q = active_clients.get(target)
+
+    if target_q is None:
+        enqueue_json(sender_out_q, {"type": "ERROR", "reason": f"User '{target}' is not online."})
+        return
+
+    relayed = {
+        "type": "E2E_MSG",
+        "from": sender,
+        "wrapped_key": pkt["wrapped_key"],
+        "nonce": pkt["nonce"],
+        "ciphertext": pkt["ciphertext"],
+        "tag": pkt["tag"],
+    }
+    enqueue_json(target_q, relayed)
+    print(f"[RELAY] '{sender}' -> '{target}' | ciphertext={pkt['ciphertext']}")
 
 
 def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> None:
@@ -104,6 +128,13 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
             print(f"[AUTH] Rejected encrypted login from {addr} (user='{candidate_user}')")
             return
 
+        with clients_lock:
+            if candidate_user in active_clients:
+                send_json(conn, {"type": "AUTH_FAIL", "reason": f"User '{candidate_user}' is already logged in."})
+                print(f"[AUTH] Rejected duplicate login for '{candidate_user}' from {addr}")
+                return
+            active_clients[candidate_user] = out_plain_q
+
         username = candidate_user
         send_json(conn, {"type": "AUTH_OK"})
         print(f"[CONNECT] '{username}' authenticated over encrypted channel from {addr}")
@@ -130,15 +161,39 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
                 raw_msg = in_plain_q.get()
                 if raw_msg is None:
                     break
-                text = raw_msg.decode("utf-8", errors="replace")
-                print(f"[CHAT] {username}: {text}")
-                broadcast_message(username, text)
+                try:
+                    pkt = json.loads(raw_msg.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    enqueue_json(out_plain_q, {"type": "ERROR", "reason": "Expected JSON payload."})
+                    continue
+
+                if not isinstance(pkt, dict):
+                    enqueue_json(out_plain_q, {"type": "ERROR", "reason": "Expected JSON object."})
+                    continue
+
+                pkt_type = pkt.get("type")
+                if pkt_type == "LIST_USERS":
+                    with clients_lock:
+                        users = sorted(active_clients.keys())
+                    enqueue_json(out_plain_q, {"type": "USERS", "users": users})
+                elif pkt_type == "GET_PUBKEY":
+                    target = pkt.get("username", "")
+                    try:
+                        pub_pem = load_public_key(target)
+                        enqueue_json(out_plain_q, {
+                            "type": "PUBKEY",
+                            "username": target,
+                            "public_pem": base64.b64encode(pub_pem).decode("ascii"),
+                        })
+                    except (ValueError, FileNotFoundError) as exc:
+                        enqueue_json(out_plain_q, {"type": "ERROR", "reason": str(exc)})
+                elif pkt_type == "E2E_MSG":
+                    relay_e2e_message(username, pkt, out_plain_q)
+                else:
+                    enqueue_json(out_plain_q, {"type": "ERROR", "reason": f"Unknown message type: {pkt_type}"})
 
         threading.Thread(target=socket_writer, daemon=True).start()
         threading.Thread(target=plaintext_router, daemon=True).start()
-
-        with clients_lock:
-            active_clients[username] = out_plain_q
 
         # --- Step 4: Main Inbound Socket Loop ---
         while True:
