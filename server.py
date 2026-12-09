@@ -1,3 +1,4 @@
+import argparse
 import getpass
 import os
 import queue
@@ -335,7 +336,16 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
         conn.close()
 
 
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Secugraphy secure chat server.")
+    parser.add_argument("--host", default=HOST,
+                        help=f"address to listen on (default {HOST}; use 0.0.0.0 for all interfaces)")
+    parser.add_argument("--port", type=int, default=PORT, help=f"TCP port (default {PORT})")
+    return parser.parse_args(argv)
+
+
 def main() -> None:
+    args = parse_args()
     server_pwd = getpass.getpass("Enter server keystore password: ")
     if not server_pwd:
         raise SystemExit("[ERROR] The server keystore password must not be empty.")
@@ -343,9 +353,12 @@ def main() -> None:
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((HOST, PORT))
+        try:
+            srv.bind((args.host, args.port))
+        except OSError as exc:
+            raise SystemExit(f"[ERROR] Cannot listen on {args.host}:{args.port}: {exc}")
         srv.listen()
-        print(f"[SERVER] Secugraphy listening on {HOST}:{PORT}...")
+        print(f"[SERVER] Secugraphy listening on {args.host}:{args.port}...")
 
         slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
 

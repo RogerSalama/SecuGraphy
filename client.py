@@ -1,3 +1,4 @@
+import argparse
 import getpass
 import json
 import queue
@@ -125,7 +126,15 @@ def decrypt_e2e_envelope(pkt: dict, own_private_pem: bytes) -> tuple[str, str]:
     return pkt.get("from", "unknown"), text
 
 
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Secugraphy secure chat client.")
+    parser.add_argument("--host", default=SERVER_HOST, help=f"server address (default {SERVER_HOST})")
+    parser.add_argument("--port", type=int, default=SERVER_PORT, help=f"server TCP port (default {SERVER_PORT})")
+    return parser.parse_args(argv)
+
+
 def main() -> None:
+    args = parse_args()
     print("=== Secugraphy Secure Chat Client ===")
     choice = input("[1] Register new user\n[2] Login\nSelect option: ").strip()
 
@@ -148,11 +157,23 @@ def main() -> None:
         print("[ERROR] Wrong password, or no local key for this user (register first).")
         return
 
-    with open(SERVER_PUB_PATH, "rb") as f:
-        server_pub_pem = f.read()
+    try:
+        with open(SERVER_PUB_PATH, "rb") as f:
+            server_pub_pem = f.read()
+    except FileNotFoundError:
+        print(f"[ERROR] Server public key not found at {SERVER_PUB_PATH}. "
+              "Start the server once to create it, or copy it from the server machine.")
+        return
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.connect((SERVER_HOST, SERVER_PORT))
+    try:
+        sock = socket.create_connection((args.host, args.port), timeout=10)
+    except ConnectionRefusedError:
+        print(f"[ERROR] No server is listening on {args.host}:{args.port}. Is server.py running?")
+        return
+    except OSError as exc:
+        print(f"[ERROR] Cannot connect to {args.host}:{args.port}: {exc}")
+        return
+    sock.settimeout(None)
     sock_file = sock.makefile("rb")
 
     # --- Step 1: Signed ECDH handshake ---
@@ -175,12 +196,17 @@ def main() -> None:
 
     start_record_writer(sock, out_cipher_q)
 
+    # Set when the connection ends, so the input loop stops instead of prompting forever.
+    disconnected = threading.Event()
+
     def socket_receiver():
         try:
             read_records(sock_file, in_cipher_q)
         except (OSError, ValueError):
             pass
-        print("\n[INFO] Server closed connection.")
+        if not disconnected.is_set():
+            disconnected.set()
+            print("\n[INFO] Server closed the connection. Press Enter to exit.")
         in_cipher_q.put(None)
 
     threading.Thread(target=socket_receiver, daemon=True).start()
@@ -270,8 +296,10 @@ def main() -> None:
     # --- Step 4: Interactive Input Loop ---
     active_recipient: str | None = None
     try:
-        while True:
+        while not disconnected.is_set():
             text = input("> ")
+            if disconnected.is_set():
+                break
             stripped = text.strip()
             if not stripped:
                 continue
@@ -307,6 +335,7 @@ def main() -> None:
     except (KeyboardInterrupt, EOFError):
         pass
     finally:
+        disconnected.set()
         out_plain_q.put(None)
         out_cipher_q.put(None)
         in_cipher_q.put(None)
