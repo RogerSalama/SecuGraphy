@@ -1,4 +1,3 @@
-import base64
 import json
 import queue
 import socket
@@ -12,23 +11,21 @@ from crypto_modules.key_manager import (
     unwrap_session_key,
     wrap_session_key,
 )
+from protocol import (
+    b64d,
+    b64e,
+    decode_json,
+    encode_json,
+    read_records,
+    recv_json,
+    send_json,
+    start_record_writer,
+)
 from worker import DecryptionWorker, EncryptionWorker
 
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 9000
 SERVER_PUB_PATH = "keys/server_pub.pem"
-
-
-def send_json(sock: socket.socket, payload: dict) -> None:
-    line = (json.dumps(payload) + "\n").encode("utf-8")
-    sock.sendall(line)
-
-
-def recv_json(sock_file) -> dict | None:
-    line = sock_file.readline()
-    if not line:
-        return None
-    return json.loads(line.decode("utf-8"))
 
 
 def build_e2e_envelope(recipient: str, text: str, recipient_pub_pem: bytes) -> dict:
@@ -43,19 +40,19 @@ def build_e2e_envelope(recipient: str, text: str, recipient_pub_pem: bytes) -> d
     return {
         "type": "E2E_MSG",
         "to": recipient,
-        "wrapped_key": base64.b64encode(wrapped_key).decode("ascii"),
-        "nonce": base64.b64encode(nonce).decode("ascii"),
-        "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
-        "tag": base64.b64encode(tag).decode("ascii"),
+        "wrapped_key": b64e(wrapped_key),
+        "nonce": b64e(nonce),
+        "ciphertext": b64e(ciphertext),
+        "tag": b64e(tag),
     }
 
 
 def decrypt_e2e_envelope(pkt: dict, own_private_pem: bytes) -> tuple[str, str]:
     """Unwraps and decrypts an E2E_MSG packet using the recipient's RSA private key."""
-    wrapped_key = base64.b64decode(pkt["wrapped_key"])
-    nonce = base64.b64decode(pkt["nonce"])
-    ciphertext = base64.b64decode(pkt["ciphertext"])
-    tag = base64.b64decode(pkt["tag"])
+    wrapped_key = b64d(pkt["wrapped_key"])
+    nonce = b64d(pkt["nonce"])
+    ciphertext = b64d(pkt["ciphertext"])
+    tag = b64d(pkt["tag"])
 
     msg_key = unwrap_session_key(wrapped_key, own_private_pem)
     inner_bytes = decrypt_aes(msg_key, nonce, ciphertext, tag)
@@ -93,7 +90,7 @@ def main() -> None:
     wrapped_key = wrap_session_key(session_key, server_pub_pem)
     send_json(sock, {
         "type": "KEY_EXCHANGE",
-        "encrypted_key": base64.b64encode(wrapped_key).decode("ascii"),
+        "encrypted_key": b64e(wrapped_key),
     })
 
     ready_resp = recv_json(sock_file)
@@ -111,28 +108,10 @@ def main() -> None:
     EncryptionWorker(session_key, out_plain_q, out_cipher_q).start()
     DecryptionWorker(session_key, in_cipher_q, in_plain_q).start()
 
-    def socket_sender():
-        while True:
-            item = out_cipher_q.get()
-            if item is None:
-                break
-            nonce, ciphertext, tag, digest = item
-            try:
-                send_json(sock, {
-                    "type": "MSG",
-                    "nonce": base64.b64encode(nonce).decode("ascii"),
-                    "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
-                    "tag": base64.b64encode(tag).decode("ascii"),
-                    "sha256": digest,
-                })
-            except OSError:
-                break
-
-    threading.Thread(target=socket_sender, daemon=True).start()     
+    start_record_writer(sock, out_cipher_q)
 
     # --- Step 3: Send Auth Credentials ---
-    auth_payload = json.dumps({"type": "AUTH", "username": username, "password": password})
-    out_plain_q.put(auth_payload.encode("utf-8"))
+    out_plain_q.put(encode_json({"type": "AUTH", "username": username, "password": password}))
 
     auth_resp = recv_json(sock_file)
     if not auth_resp or auth_resp.get("type") != "AUTH_OK":
@@ -153,7 +132,7 @@ def main() -> None:
     print("Commands: /users | /to <user> | @<user> <msg> | /quit\n")
 
     def send_control(payload: dict) -> None:
-        out_plain_q.put(json.dumps(payload).encode("utf-8"))
+        out_plain_q.put(encode_json(payload))
 
     def get_peer_pubkey(target: str, timeout: float = 5.0) -> bytes:
         with pubkey_cond:
@@ -175,18 +154,11 @@ def main() -> None:
             raise ValueError(f"Could not fetch public key for '{target}'.")
 
     def socket_receiver():
-        while True:
-            pkt = recv_json(sock_file)
-            if pkt is None:
-                print("\n[INFO] Server closed connection.")
-                break
-            if pkt.get("type") == "MSG":
-                in_cipher_q.put((
-                    base64.b64decode(pkt["nonce"]),
-                    base64.b64decode(pkt["ciphertext"]),
-                    base64.b64decode(pkt["tag"]),
-                    pkt["sha256"],
-                ))
+        try:
+            read_records(sock_file, in_cipher_q)
+        except (OSError, ValueError):
+            pass
+        print("\n[INFO] Server closed connection.")
 
     def inbound_handler():
         while True:
@@ -194,8 +166,8 @@ def main() -> None:
             if msg_bytes is None:
                 break
             try:
-                pkt = json.loads(msg_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                pkt = decode_json(msg_bytes)
+            except ValueError:
                 continue
 
             pkt_type = pkt.get("type")
@@ -204,7 +176,7 @@ def main() -> None:
                 print(f"\r[ONLINE] {users}\n> ", end="", flush=True)
             elif pkt_type == "PUBKEY":
                 peer_user = pkt["username"]
-                pub_pem = base64.b64decode(pkt["public_pem"])
+                pub_pem = b64d(pkt["public_pem"])
                 with pubkey_cond:
                     peer_pubkeys[peer_user] = pub_pem
                     pubkey_cond.notify_all()

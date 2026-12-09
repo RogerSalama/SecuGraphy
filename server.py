@@ -1,5 +1,3 @@
-import base64
-import json
 import os
 import queue
 import socket
@@ -12,6 +10,17 @@ from crypto_modules.key_manager import (
     save_encrypted_private_key,
     unwrap_session_key,
 )
+from protocol import (
+    b64d,
+    b64e,
+    decode_json,
+    encode_json,
+    packet_to_record,
+    read_records,
+    recv_json,
+    send_json,
+    start_record_writer,
+)
 from worker import DecryptionWorker, EncryptionWorker
 
 HOST = "127.0.0.1"
@@ -22,18 +31,6 @@ SERVER_PUB_PATH = "keys/server_pub.pem"
 # Maps username -> outbound plaintext_queue
 active_clients: dict[str, queue.Queue] = {}
 clients_lock = threading.Lock()
-
-
-def send_json(sock: socket.socket, payload: dict) -> None:
-    line = (json.dumps(payload) + "\n").encode("utf-8")
-    sock.sendall(line)
-
-
-def recv_json(sock_file) -> dict | None:
-    line = sock_file.readline()
-    if not line:
-        return None
-    return json.loads(line.decode("utf-8"))
 
 
 def bootstrap_server_keys(server_password: str) -> bytes:
@@ -54,7 +51,7 @@ def bootstrap_server_keys(server_password: str) -> bytes:
 
 def enqueue_json(out_plain_q: queue.Queue, payload: dict) -> None:
     """Serializes a control or relay packet for transport encryption."""
-    out_plain_q.put(json.dumps(payload).encode("utf-8"))
+    out_plain_q.put(encode_json(payload))
 
 
 def relay_e2e_message(sender: str, pkt: dict, sender_out_q: queue.Queue) -> None:
@@ -98,7 +95,7 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
         if not key_pkt or key_pkt.get("type") != "KEY_EXCHANGE":
             return
 
-        wrapped_key = base64.b64decode(key_pkt["encrypted_key"])
+        wrapped_key = b64d(key_pkt["encrypted_key"])
         session_key = unwrap_session_key(wrapped_key, server_priv_pem)
         send_json(conn, {"type": "READY"})
 
@@ -113,14 +110,9 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
         if not enc_auth or enc_auth.get("type") != "MSG":
             return
 
-        in_cipher_q.put((
-            base64.b64decode(enc_auth["nonce"]),
-            base64.b64decode(enc_auth["ciphertext"]),
-            base64.b64decode(enc_auth["tag"]),
-            enc_auth["sha256"],
-        ))
+        in_cipher_q.put(packet_to_record(enc_auth))
 
-        auth_pkt = json.loads(in_plain_q.get(timeout=5).decode("utf-8"))
+        auth_pkt = decode_json(in_plain_q.get(timeout=5))
         candidate_user = auth_pkt.get("username", "")
         candidate_pass = auth_pkt.get("password", "")
         if auth_pkt.get("type") != "AUTH" or not verify_user(candidate_user, candidate_pass):
@@ -139,36 +131,15 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
         send_json(conn, {"type": "AUTH_OK"})
         print(f"[CONNECT] '{username}' authenticated over encrypted channel from {addr}")
 
-        def socket_writer():
-            while True:
-                item = out_cipher_q.get()
-                if item is None:
-                    break
-                nonce, ciphertext, tag, digest = item
-                try:
-                    send_json(conn, {
-                        "type": "MSG",
-                        "nonce": base64.b64encode(nonce).decode("ascii"),
-                        "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
-                        "tag": base64.b64encode(tag).decode("ascii"),
-                        "sha256": digest,
-                    })
-                except OSError:
-                    break
-
         def plaintext_router():
             while True:
                 raw_msg = in_plain_q.get()
                 if raw_msg is None:
                     break
                 try:
-                    pkt = json.loads(raw_msg.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    enqueue_json(out_plain_q, {"type": "ERROR", "reason": "Expected JSON payload."})
-                    continue
-
-                if not isinstance(pkt, dict):
-                    enqueue_json(out_plain_q, {"type": "ERROR", "reason": "Expected JSON object."})
+                    pkt = decode_json(raw_msg)
+                except ValueError as exc:
+                    enqueue_json(out_plain_q, {"type": "ERROR", "reason": str(exc)})
                     continue
 
                 pkt_type = pkt.get("type")
@@ -183,7 +154,7 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
                         enqueue_json(out_plain_q, {
                             "type": "PUBKEY",
                             "username": target,
-                            "public_pem": base64.b64encode(pub_pem).decode("ascii"),
+                            "public_pem": b64e(pub_pem),
                         })
                     except (ValueError, FileNotFoundError) as exc:
                         enqueue_json(out_plain_q, {"type": "ERROR", "reason": str(exc)})
@@ -192,21 +163,11 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
                 else:
                     enqueue_json(out_plain_q, {"type": "ERROR", "reason": f"Unknown message type: {pkt_type}"})
 
-        threading.Thread(target=socket_writer, daemon=True).start()
+        start_record_writer(conn, out_cipher_q)
         threading.Thread(target=plaintext_router, daemon=True).start()
 
         # --- Step 4: Main Inbound Socket Loop ---
-        while True:
-            pkt = recv_json(sock_file)
-            if pkt is None:
-                break
-            if pkt.get("type") == "MSG":
-                in_cipher_q.put((
-                    base64.b64decode(pkt["nonce"]),
-                    base64.b64decode(pkt["ciphertext"]),
-                    base64.b64decode(pkt["tag"]),
-                    pkt["sha256"],
-                ))
+        read_records(sock_file, in_cipher_q)
 
     except Exception as exc:
         print(f"[ERROR] Connection error for '{username or addr}': {exc}")
