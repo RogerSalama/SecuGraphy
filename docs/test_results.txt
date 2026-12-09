@@ -1,0 +1,100 @@
+SecuGraphy test run — 2026-12-09 — Python 3.13.18, PyCryptodome 4.7.0
+Command: python test_suite.py
+
+test_pem_format (tests.test_asymmetric.TestAsymmetric.test_pem_format) ... ok
+test_public_key_cannot_decrypt (tests.test_asymmetric.TestAsymmetric.test_public_key_cannot_decrypt) ... ok
+test_randomized_encryption (tests.test_asymmetric.TestAsymmetric.test_randomized_encryption) ... ok
+test_round_trip_session_key (tests.test_asymmetric.TestAsymmetric.test_round_trip_session_key) ... ok
+test_tampered_ciphertext_rejected (tests.test_asymmetric.TestAsymmetric.test_tampered_ciphertext_rejected) ... ok
+test_wrong_private_key_rejected (tests.test_asymmetric.TestAsymmetric.test_wrong_private_key_rejected) ... ok
+test_duplicate_registration_rejected (tests.test_auth.TestAuth.test_duplicate_registration_rejected) ... ok
+test_invalid_usernames_rejected (tests.test_auth.TestAuth.test_invalid_usernames_rejected) ... ok
+test_key_file_salt_differs_from_password_salt (tests.test_auth.TestAuth.test_key_file_salt_differs_from_password_salt) ... ok
+test_register_creates_key_files (tests.test_auth.TestAuth.test_register_creates_key_files) ... ok
+test_register_writes_salted_pbkdf2_record (tests.test_auth.TestAuth.test_register_writes_salted_pbkdf2_record) ... ok
+test_same_password_different_hashes (tests.test_auth.TestAuth.test_same_password_different_hashes) ... ok
+test_short_password_rejected (tests.test_auth.TestAuth.test_short_password_rejected) ... ok
+test_user_exists (tests.test_auth.TestAuth.test_user_exists) ... ok
+test_verify_correct_password (tests.test_auth.TestAuth.test_verify_correct_password) ... ok
+test_verify_malformed_input_from_network (tests.test_auth.TestAuth.test_verify_malformed_input_from_network) ... ok
+test_verify_unknown_user (tests.test_auth.TestAuth.test_verify_unknown_user) ... ok
+test_verify_wrong_password (tests.test_auth.TestAuth.test_verify_wrong_password) ... ok
+test_associated_data_must_match (tests.test_block_cipher.TestBlockCipher.test_associated_data_must_match) ... ok
+test_non_128_bit_keys_rejected (tests.test_block_cipher.TestBlockCipher.test_non_128_bit_keys_rejected) ... ok
+test_nonce_unique_per_message (tests.test_block_cipher.TestBlockCipher.test_nonce_unique_per_message) ... ok
+test_round_trip (tests.test_block_cipher.TestBlockCipher.test_round_trip) ... ok
+test_tampered_ciphertext_rejected (tests.test_block_cipher.TestBlockCipher.test_tampered_ciphertext_rejected) ... ok
+test_wrong_key_rejected (tests.test_block_cipher.TestBlockCipher.test_wrong_key_rejected) ... ok
+test_client_refuses_wrong_server_key (tests.test_e2e.TestEndToEndMessaging.test_client_refuses_wrong_server_key) ... ok
+test_correct_password_with_wrong_user_key_rejected (tests.test_e2e.TestEndToEndMessaging.test_correct_password_with_wrong_user_key_rejected) ... ok
+test_duplicate_login_rejected (tests.test_e2e.TestEndToEndMessaging.test_duplicate_login_rejected) ... [CONNECT] 'alice' authenticated over encrypted channel from ('127.0.0.1', 45100)
+[AUTH] Rejected duplicate login for 'alice' from ('127.0.0.1', 45104)
+ok
+test_idle_unauthenticated_connection_dropped (tests.test_e2e.TestEndToEndMessaging.test_idle_unauthenticated_connection_dropped) ... ok
+test_list_users_and_offline_error (tests.test_e2e.TestEndToEndMessaging.test_list_users_and_offline_error) ... [CONNECT] 'alice' authenticated over encrypted channel from ('127.0.0.1', 41448)
+ok
+test_oversized_line_closes_connection (tests.test_e2e.TestEndToEndMessaging.test_oversized_line_closes_connection) ... ok
+test_repeated_wrong_passwords_are_throttled (tests.test_e2e.TestEndToEndMessaging.test_repeated_wrong_passwords_are_throttled) ... ok
+test_replayed_login_is_rejected (tests.test_e2e.TestEndToEndMessaging.test_replayed_login_is_rejected) ... [CONNECT] 'alice' authenticated over encrypted channel from ('127.0.0.1', 41740)
+ok
+test_tampered_e2e_envelope_rejected (tests.test_e2e.TestEndToEndMessaging.test_tampered_e2e_envelope_rejected) ... ok
+test_three_client_e2e_isolation_and_server_blindness (tests.test_e2e.TestEndToEndMessaging.test_three_client_e2e_isolation_and_server_blindness) ... [CONNECT] 'alice' authenticated over encrypted channel from ('127.0.0.1', 56254)
+ok
+test_reflected_record_fails_authentication (tests.test_e2e.TestRecordLayerOnLiveConnection.test_reflected_record_fails_authentication) ... [CONNECT] 'alice' authenticated over encrypted channel from ('127.0.0.1', 43778)
+ok
+test_replayed_record_in_live_session_closes_connection (tests.test_e2e.TestRecordLayerOnLiveConnection.test_replayed_record_in_live_session_closes_connection) ... [CONNECT] 'alice' authenticated over encrypted channel from ('127.0.0.1', 58222)
+ok
+test_wire_carries_no_plaintext_hash (tests.test_e2e.TestRecordLayerOnLiveConnection.test_wire_carries_no_plaintext_hash) ... [CONNECT] 'alice' authenticated over encrypted channel from ('127.0.0.1', 40148)
+ok[DISCONNECT] 'alice' disconnected.
+
+test_default_length_is_aes128 (tests.test_hashing.TestDeriveKey.test_default_length_is_aes128) ... ok
+test_deterministic (tests.test_hashing.TestDeriveKey.test_deterministic) ... ok
+test_matches_stdlib_pbkdf2_sha256 (tests.test_hashing.TestDeriveKey.test_matches_stdlib_pbkdf2_sha256) ... ok
+test_non_latin_password (tests.test_hashing.TestDeriveKey.test_non_latin_password) ... ok
+test_salt_and_password_change_key (tests.test_hashing.TestDeriveKey.test_salt_and_password_change_key) ... ok
+test_known_vector (tests.test_hashing.TestSha256.test_known_vector) ... ok
+test_verify_accepts_match (tests.test_hashing.TestSha256.test_verify_accepts_match) ... ok
+test_verify_rejects_changed_data (tests.test_hashing.TestSha256.test_verify_rejects_changed_data) ... ok
+test_verify_rejects_malformed_digest (tests.test_hashing.TestSha256.test_verify_rejects_malformed_digest) ... ok
+test_both_sides_derive_same_keys (tests.test_key_exchange.TestKeyExchange.test_both_sides_derive_same_keys) ... ok
+test_different_nonces_give_different_keys (tests.test_key_exchange.TestKeyExchange.test_different_nonces_give_different_keys) ... ok
+test_fresh_ephemerals_give_fresh_keys (tests.test_key_exchange.TestKeyExchange.test_fresh_ephemerals_give_fresh_keys) ... ok
+test_rejects_bad_peer_keys (tests.test_key_exchange.TestKeyExchange.test_rejects_bad_peer_keys) ... ok
+test_rejects_short_nonce (tests.test_key_exchange.TestKeyExchange.test_rejects_short_nonce) ... ok
+test_transcript_binds_every_field (tests.test_key_exchange.TestKeyExchange.test_transcript_binds_every_field) ... ok
+test_file_layout_and_no_plaintext (tests.test_key_manager.TestKeystore.test_file_layout_and_no_plaintext) ... ok
+test_fresh_salt_each_save (tests.test_key_manager.TestKeystore.test_fresh_salt_each_save) ... ok
+test_save_load_round_trip (tests.test_key_manager.TestKeystore.test_save_load_round_trip) ... ok
+test_tampered_file_rejected (tests.test_key_manager.TestKeystore.test_tampered_file_rejected) ... ok
+test_truncated_file_rejected (tests.test_key_manager.TestKeystore.test_truncated_file_rejected) ... ok
+test_wrong_password_raises_value_error (tests.test_key_manager.TestKeystore.test_wrong_password_raises_value_error) ... ok
+test_session_key_is_16_random_bytes (tests.test_key_manager.TestSessionKey.test_session_key_is_16_random_bytes) ... ok
+test_unwrap_rejects_garbage (tests.test_key_manager.TestSessionKey.test_unwrap_rejects_garbage) ... ok
+test_unwrap_rejects_wrong_length_key (tests.test_key_manager.TestSessionKey.test_unwrap_rejects_wrong_length_key) ... ok
+test_wrap_unwrap_round_trip (tests.test_key_manager.TestSessionKey.test_wrap_unwrap_round_trip) ... ok
+test_changed_data_fails (tests.test_signatures.TestSignatures.test_changed_data_fails) ... ok
+test_changed_signature_fails (tests.test_signatures.TestSignatures.test_changed_signature_fails) ... ok
+test_malformed_input_returns_false (tests.test_signatures.TestSignatures.test_malformed_input_returns_false) ... ok
+test_sign_and_verify (tests.test_signatures.TestSignatures.test_sign_and_verify) ... ok
+test_signatures_are_randomized (tests.test_signatures.TestSignatures.test_signatures_are_randomized) ... ok
+test_signing_with_public_key_rejected (tests.test_signatures.TestSignatures.test_signing_with_public_key_rejected) ... ok
+test_wrong_key_fails (tests.test_signatures.TestSignatures.test_wrong_key_fails) ... ok
+test_changed_sequence_number_fails_tag (tests.test_worker.TestWorkers.test_changed_sequence_number_fails_tag) ... ok
+test_dropped_record_closes_connection (tests.test_worker.TestWorkers.test_dropped_record_closes_connection) ... ok
+test_encryption_output_format (tests.test_worker.TestWorkers.test_encryption_output_format) ... ok
+test_end_to_end_round_trip_in_order (tests.test_worker.TestWorkers.test_end_to_end_round_trip_in_order) ... ok
+test_failed_tag_is_fatal_on_live_connection (tests.test_worker.TestWorkers.test_failed_tag_is_fatal_on_live_connection) ... ok
+test_fresh_nonce_per_message (tests.test_worker.TestWorkers.test_fresh_nonce_per_message) ... ok
+test_malformed_items_do_not_kill_worker (tests.test_worker.TestWorkers.test_malformed_items_do_not_kill_worker) ... ok
+test_no_plaintext_hash_on_the_wire (tests.test_worker.TestWorkers.test_no_plaintext_hash_on_the_wire) ... ok
+test_reordered_records_close_connection (tests.test_worker.TestWorkers.test_reordered_records_close_connection) ... ok
+test_replayed_record_closes_connection (tests.test_worker.TestWorkers.test_replayed_record_closes_connection) ... ok
+test_str_input_is_encoded (tests.test_worker.TestWorkers.test_str_input_is_encoded) ... ok
+test_tampered_ciphertext_dropped (tests.test_worker.TestWorkers.test_tampered_ciphertext_dropped) ... ok
+test_tampered_tag_and_nonce_dropped (tests.test_worker.TestWorkers.test_tampered_tag_and_nonce_dropped) ... ok
+test_wrong_key_dropped (tests.test_worker.TestWorkers.test_wrong_key_dropped) ... ok
+
+----------------------------------------------------------------------
+Ran 83 tests in 21.479s
+
+OK
