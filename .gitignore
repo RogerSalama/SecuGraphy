@@ -1,5 +1,8 @@
 .codelens/
 __pycache__/
 .venv/
+.idea/
 keys/*
 !keys/.gitkeep
+server_data/
+client_data/
