@@ -103,7 +103,7 @@ Secugraphy/
   * **Key Functions:**
     * `sha256_digest(data: bytes) -> str`: Computes the hex-encoded SHA-256 digest of raw bytes.
     * `verify_sha256(data: bytes, expected_hex: str) -> bool`: Performs a constant-time digest check using `hmac.compare_digest`.
-    * `derive_key(password: str, salt: bytes, dk_len: int = 16) -> bytes`: Derives a 16-byte AES key from a user password and random salt (`100,000` PBKDF2-HMAC-SHA256 iterations).
+    * `derive_key(password: str, salt: bytes, dk_len: int = 16) -> bytes`: Derives a 16-byte AES key from a user password and random salt (`600,000` PBKDF2-HMAC-SHA256 iterations).
 
 * **`crypto_modules/key_manager.py` — Module 4: Key Management**
   * **What goes here:** Manages the full cryptographic key lifecycle: generating ephemeral session keys, wrapping them for network transport, and protecting private keys at rest on disk.

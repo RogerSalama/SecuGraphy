@@ -39,6 +39,9 @@ USERS_FILE_NAME = "users.json"
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _RESERVED_USERNAMES = {"server"}
 
+# Shortest password register_user accepts.
+MIN_PASSWORD_LEN = 8
+
 # Serializes read-modify-write of users.json between threads of one process.
 _users_lock = threading.Lock()
 
@@ -91,14 +94,15 @@ def register_user(username: str, password: str) -> None:
     2. Generates an RSA-2048 keypair, saves keys/<username>_pub.pem and the password-encrypted
        keys/<username>_priv.enc.
 
-    Raises ValueError if the username is invalid or taken, or the password is empty.
+    Raises ValueError if the username is invalid or taken, or the password is shorter
+    than MIN_PASSWORD_LEN characters.
     """
     if not is_valid_username(username):
         raise ValueError(
             "Invalid username: use 1-32 letters, digits, '_' or '-' (and not 'server')."
         )
-    if not isinstance(password, str) or not password:
-        raise ValueError("Password must not be empty.")
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LEN:
+        raise ValueError(f"Password must be at least {MIN_PASSWORD_LEN} characters.")
 
     os.makedirs(KEYS_DIR, exist_ok=True)
 

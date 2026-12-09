@@ -111,7 +111,7 @@ class TestEndToEndMessaging(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         auth.KEYS_DIR = self.tmp.name
 
-        for user, pwd in (("alice", "pw-alice"), ("bob", "pw-bob"), ("charlie", "pw-charlie")):
+        for user, pwd in (("alice", "pw-alice"), ("bob", "pw-bob-123"), ("charlie", "pw-charlie")):
             auth.register_user(user, pwd)
 
         self.server_priv_pem, self.server_pub_pem = generate_rsa_keypair()
@@ -155,7 +155,7 @@ class TestEndToEndMessaging(unittest.TestCase):
 
     def test_three_client_e2e_isolation_and_server_blindness(self) -> None:
         alice = self._connect("alice", "pw-alice")
-        bob = self._connect("bob", "pw-bob")
+        bob = self._connect("bob", "pw-bob-123")
         charlie = self._connect("charlie", "pw-charlie")
 
         secret_text = "meet at midnight - top secret"
@@ -191,7 +191,7 @@ class TestEndToEndMessaging(unittest.TestCase):
 
     def test_list_users_and_offline_error(self) -> None:
         alice = self._connect("alice", "pw-alice")
-        self._connect("bob", "pw-bob")
+        self._connect("bob", "pw-bob-123")
 
         alice.send_ctrl({"type": "LIST_USERS"})
         users_pkt = alice.received.get(timeout=TIMEOUT)
@@ -206,7 +206,7 @@ class TestEndToEndMessaging(unittest.TestCase):
 
     def test_tampered_e2e_envelope_rejected(self) -> None:
         bob_pub = auth.load_public_key("bob")
-        bob_priv = auth.load_user_private_key("bob", "pw-bob")
+        bob_priv = auth.load_user_private_key("bob", "pw-bob-123")
         env = build_e2e_envelope("bob", "authentic message", bob_pub)
         env["from"] = "alice"
 
@@ -313,7 +313,7 @@ class TestEndToEndMessaging(unittest.TestCase):
             self._raw_login("alice", "pw-alice", server_pub_pem=impostor_pub)
 
     def test_correct_password_with_wrong_user_key_rejected(self) -> None:
-        bob_priv = auth.load_user_private_key("bob", "pw-bob")
+        bob_priv = auth.load_user_private_key("bob", "pw-bob-123")
         with redirect_stdout(StringIO()):
             sock, sock_file, k_s2c, _, _ = self._raw_login("alice", "pw-alice", priv_pem=bob_priv)
             try:

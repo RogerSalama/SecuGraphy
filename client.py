@@ -1,3 +1,4 @@
+import getpass
 import json
 import queue
 import socket
@@ -129,7 +130,8 @@ def main() -> None:
     choice = input("[1] Register new user\n[2] Login\nSelect option: ").strip()
 
     username = input("Username: ").strip()
-    password = input("Password: ").strip()
+    # getpass hides the password; it is not stripped, so spaces are part of it.
+    password = getpass.getpass("Password: ")
 
     if choice == "1":
         try:

@@ -1,3 +1,4 @@
+import getpass
 import os
 import queue
 import socket
@@ -335,7 +336,9 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
 
 
 def main() -> None:
-    server_pwd = input("Enter server keystore password: ").strip()
+    server_pwd = getpass.getpass("Enter server keystore password: ")
+    if not server_pwd:
+        raise SystemExit("[ERROR] The server keystore password must not be empty.")
     server_priv_pem = bootstrap_server_keys(server_pwd)
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
