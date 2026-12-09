@@ -1,8 +1,15 @@
 """Wire format shared by server.py and client.py.
 
-Every packet is one line of JSON terminated by "\\n". Before the handshake
-finishes, packets are plaintext (HELLO, SERVER_HELLO). After it, every packet is
-a MSG record whose fields come from the EncryptionWorker:
+Every packet is one line of JSON terminated by "\\n".
+
+Handshake (plaintext, signed ECDH; see crypto_modules/key_exchange.py):
+    C -> S  {"type": "HELLO", "client_eph": b64 DER P-256, "client_nonce": b64 16 bytes}
+    S -> C  {"type": "SERVER_HELLO", "server_eph": b64, "server_nonce": b64,
+             "server_sig": b64 RSA-PSS(server key, h)}
+  h = transcript_hash(...). Both sides derive k_c2s and k_s2c with ECDH + HKDF.
+
+Everything after that is a MSG record (client sends under k_c2s, server under
+k_s2c), whose fields come from the EncryptionWorker:
     {"type": "MSG", "seq": int, "nonce": b64, "ciphertext": b64, "tag": b64}
 seq is authenticated by the EAX tag (worker.py); there is no plaintext hash.
 """
@@ -18,8 +25,8 @@ MAX_LINE = 64 * 1024
 
 # Message types
 MSG = "MSG"
-KEY_EXCHANGE = "KEY_EXCHANGE"
-READY = "READY"
+HELLO = "HELLO"
+SERVER_HELLO = "SERVER_HELLO"
 AUTH = "AUTH"
 AUTH_OK = "AUTH_OK"
 AUTH_FAIL = "AUTH_FAIL"
@@ -29,6 +36,10 @@ GET_PUBKEY = "GET_PUBKEY"
 PUBKEY = "PUBKEY"
 E2E_MSG = "E2E_MSG"
 ERROR = "ERROR"
+
+# The client signs h || CLIENT_SIG_LABEL in AUTH, so its signature can never be
+# mistaken for (or replayed as) a signature made in another role.
+CLIENT_SIG_LABEL = b"client"
 
 
 class ProtocolError(ValueError):

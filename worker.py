@@ -86,11 +86,16 @@ class DecryptionWorker(threading.Thread):
     """Reads (seq, nonce, ciphertext, tag) tuples from ciphertext_queue, verifies the
     AES-EAX tag (which covers seq) and writes the plaintext bytes to plaintext_queue.
 
-    * A record that fails the tag is dropped with a tamper alert; the expected
-      sequence number does not move, so forged records cannot desynchronise us.
+    * A record that fails the tag (forged, changed, or sealed with the other
+      direction's key) gets a tamper alert and is dropped; the expected sequence
+      number does not move.
     * An authentic record with the wrong sequence number means a replay, a drop
-      or a reorder. The worker raises a tamper alert, calls on_violation (the
-      caller closes the connection there), forwards None and stops.
+      or a reorder.
+
+    With on_violation set (a live connection), either case is fatal, as in TLS:
+    the worker calls on_violation (the caller closes the socket there), forwards
+    None and stops. Without it, failed records are just dropped and the worker
+    carries on, and only a sequence violation stops it.
     """
 
     def __init__(self, key: bytes, ciphertext_queue: queue.Queue, plaintext_queue: queue.Queue,
@@ -120,19 +125,25 @@ class DecryptionWorker(threading.Thread):
             except (TypeError, ValueError) as exc:
                 self.tamper_count += 1
                 _log(f"[TAMPER ALERT] AES-EAX authentication failed, packet dropped: {exc}")
+                if self.on_violation is not None:
+                    self._fail()
+                    break
                 continue
             if seq != self.expected_seq:
                 self.tamper_count += 1
                 self.sequence_violation = True
                 _log(f"[TAMPER ALERT] Record {seq} arrived when {self.expected_seq} was expected "
                      "(replayed, dropped or reordered); closing the connection.")
-                if self.on_violation is not None:
-                    try:
-                        self.on_violation()
-                    except Exception as exc:  # noqa: BLE001 - must still stop the pipeline
-                        _log(f"[WORKER] on_violation failed: {type(exc).__name__}: {exc}")
-                self.plaintext_queue.put(None)
+                self._fail()
                 break
             self.expected_seq += 1
             self.decrypted_count += 1
             self.plaintext_queue.put(plaintext)
+
+    def _fail(self) -> None:
+        if self.on_violation is not None:
+            try:
+                self.on_violation()
+            except Exception as exc:  # noqa: BLE001 - must still stop the pipeline
+                _log(f"[WORKER] on_violation failed: {type(exc).__name__}: {exc}")
+        self.plaintext_queue.put(None)

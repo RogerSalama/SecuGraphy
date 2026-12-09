@@ -5,12 +5,34 @@ import threading
 
 from crypto_modules.asymmetric import generate_rsa_keypair
 from crypto_modules.auth import load_public_key, verify_user
+from crypto_modules.key_exchange import (
+    NONCE_LEN,
+    derive_session_keys,
+    import_peer_public,
+    new_ephemeral,
+    new_nonce,
+    transcript_hash,
+)
 from crypto_modules.key_manager import (
     load_encrypted_private_key,
     save_encrypted_private_key,
-    unwrap_session_key,
 )
+from crypto_modules.signatures import sign_pss, verify_pss
 from protocol import (
+    AUTH,
+    AUTH_FAIL,
+    AUTH_OK,
+    CLIENT_SIG_LABEL,
+    E2E_MSG,
+    ERROR,
+    GET_PUBKEY,
+    HELLO,
+    LIST_USERS,
+    MSG,
+    PUBKEY,
+    SERVER_HELLO,
+    USERS,
+    ProtocolError,
     b64d,
     b64e,
     decode_json,
@@ -60,18 +82,18 @@ def relay_e2e_message(sender: str, pkt: dict, sender_out_q: queue.Queue) -> None
     target = pkt.get("to")
     required = ("wrapped_key", "nonce", "ciphertext", "tag")
     if not isinstance(target, str) or not all(isinstance(pkt.get(k), str) for k in required):
-        enqueue_json(sender_out_q, {"type": "ERROR", "reason": "Malformed E2E_MSG packet."})
+        enqueue_json(sender_out_q, {"type": ERROR, "reason": "Malformed E2E_MSG packet."})
         return
 
     with clients_lock:
         target_q = active_clients.get(target)
 
     if target_q is None:
-        enqueue_json(sender_out_q, {"type": "ERROR", "reason": f"User '{target}' is not online."})
+        enqueue_json(sender_out_q, {"type": ERROR, "reason": f"User '{target}' is not online."})
         return
 
     relayed = {
-        "type": "E2E_MSG",
+        "type": E2E_MSG,
         "from": sender,
         "wrapped_key": pkt["wrapped_key"],
         "nonce": pkt["nonce"],
@@ -82,6 +104,56 @@ def relay_e2e_message(sender: str, pkt: dict, sender_out_q: queue.Queue) -> None
     print(f"[RELAY] '{sender}' -> '{target}' | ciphertext={pkt['ciphertext']}")
 
 
+def server_handshake(conn: socket.socket, sock_file, server_priv_pem: bytes) -> tuple[bytes, bytes, bytes]:
+    """Runs the server side of the signed ECDH handshake.
+
+    Reads HELLO {client_eph, client_nonce}, answers SERVER_HELLO {server_eph,
+    server_nonce, server_sig} with server_sig = RSA-PSS(server key, h), and
+    returns (k_c2s, k_s2c, h). The ephemeral private key is discarded on return.
+    Raises ProtocolError (or ValueError) on a malformed HELLO.
+    """
+    hello = recv_json(sock_file)
+    if hello is None:
+        raise ProtocolError("Connection closed before HELLO.")
+    if hello.get("type") != HELLO:
+        raise ProtocolError(f"Expected HELLO, got {hello.get('type')!r}.")
+    client_eph = b64d(hello.get("client_eph"))
+    client_nonce = b64d(hello.get("client_nonce"))
+    if len(client_nonce) != NONCE_LEN:
+        raise ProtocolError("Bad client nonce length.")
+    import_peer_public(client_eph)  # reject a bad point before doing any signing work
+
+    eph_priv, server_eph = new_ephemeral()
+    server_nonce = new_nonce()
+    h = transcript_hash(client_eph, client_nonce, server_eph, server_nonce)
+    send_json(conn, {
+        "type": SERVER_HELLO,
+        "server_eph": b64e(server_eph),
+        "server_nonce": b64e(server_nonce),
+        "server_sig": b64e(sign_pss(server_priv_pem, h)),
+    })
+    k_c2s, k_s2c = derive_session_keys(eph_priv, client_eph, client_nonce, server_nonce, h)
+    del eph_priv
+    return k_c2s, k_s2c, h
+
+
+def check_login(auth_pkt: dict, h: bytes) -> str | None:
+    """Returns the username if the AUTH packet proves both the password and the
+    user's RSA private key (client_sig over h || "client"), else None."""
+    if auth_pkt.get("type") != AUTH:
+        return None
+    username = auth_pkt.get("username")
+    password = auth_pkt.get("password")
+    # verify_user always does the PBKDF2 work, even for unknown users.
+    password_ok = verify_user(username, password)
+    try:
+        client_sig = b64d(auth_pkt.get("client_sig"))
+        sig_ok = password_ok and verify_pss(load_public_key(username), h + CLIENT_SIG_LABEL, client_sig)
+    except (ValueError, FileNotFoundError):
+        sig_ok = False
+    return username if (password_ok and sig_ok) else None
+
+
 def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> None:
     sock_file = conn.makefile("rb")
     username = None
@@ -89,48 +161,44 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
     out_cipher_q: queue.Queue = queue.Queue()
     in_cipher_q: queue.Queue = queue.Queue()
     in_plain_q: queue.Queue = queue.Queue()
+    writer = None
 
     try:
-        # --- Step 1: Session Key Exchange ---
-        key_pkt = recv_json(sock_file)
-        if not key_pkt or key_pkt.get("type") != "KEY_EXCHANGE":
-            return
+        # --- Step 1: Signed ECDH handshake (plaintext HELLO / SERVER_HELLO) ---
+        k_c2s, k_s2c, h = server_handshake(conn, sock_file, server_priv_pem)
 
-        wrapped_key = b64d(key_pkt["encrypted_key"])
-        session_key = unwrap_session_key(wrapped_key, server_priv_pem)
-        send_json(conn, {"type": "READY"})
+        # --- Step 2: Start crypto workers & socket writer, one key per direction ---
+        EncryptionWorker(k_s2c, out_plain_q, out_cipher_q).start()
+        DecryptionWorker(k_c2s, in_cipher_q, in_plain_q,
+                         on_violation=lambda: shutdown_socket(conn)).start()
+        writer = start_record_writer(conn, out_cipher_q)
 
-        # --- Step 2: Start Crypto Workers & Socket Writer ---
-        enc_worker = EncryptionWorker(session_key, out_plain_q, out_cipher_q)
-        dec_worker = DecryptionWorker(session_key, in_cipher_q, in_plain_q,
-                                      on_violation=lambda: shutdown_socket(conn))
-        enc_worker.start()
-        dec_worker.start()
-
-        # --- Step 3: Encrypted Authentication Handshake ---
+        # --- Step 3: Encrypted authentication: password + proof of the user's RSA key ---
         enc_auth = recv_json(sock_file)
-        if not enc_auth or enc_auth.get("type") != "MSG":
+        if not enc_auth or enc_auth.get("type") != MSG:
             return
-
         in_cipher_q.put(packet_to_record(enc_auth))
 
-        auth_pkt = decode_json(in_plain_q.get(timeout=5))
-        candidate_user = auth_pkt.get("username", "")
-        candidate_pass = auth_pkt.get("password", "")
-        if auth_pkt.get("type") != "AUTH" or not verify_user(candidate_user, candidate_pass):
-            send_json(conn, {"type": "AUTH_FAIL", "reason": "Invalid credentials"})
-            print(f"[AUTH] Rejected encrypted login from {addr} (user='{candidate_user}')")
+        auth_raw = in_plain_q.get(timeout=5)
+        if auth_raw is None:
+            return
+        auth_pkt = decode_json(auth_raw)
+        candidate_user = check_login(auth_pkt, h)
+        if candidate_user is None:
+            enqueue_json(out_plain_q, {"type": AUTH_FAIL, "reason": "Invalid credentials"})
+            print(f"[AUTH] Rejected login from {addr} (user={auth_pkt.get('username')!r})")
             return
 
         with clients_lock:
             if candidate_user in active_clients:
-                send_json(conn, {"type": "AUTH_FAIL", "reason": f"User '{candidate_user}' is already logged in."})
+                enqueue_json(out_plain_q, {"type": AUTH_FAIL,
+                                           "reason": f"User '{candidate_user}' is already logged in."})
                 print(f"[AUTH] Rejected duplicate login for '{candidate_user}' from {addr}")
                 return
             active_clients[candidate_user] = out_plain_q
 
         username = candidate_user
-        send_json(conn, {"type": "AUTH_OK"})
+        enqueue_json(out_plain_q, {"type": AUTH_OK})
         print(f"[CONNECT] '{username}' authenticated over encrypted channel from {addr}")
 
         def plaintext_router():
@@ -141,31 +209,30 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
                 try:
                     pkt = decode_json(raw_msg)
                 except ValueError as exc:
-                    enqueue_json(out_plain_q, {"type": "ERROR", "reason": str(exc)})
+                    enqueue_json(out_plain_q, {"type": ERROR, "reason": str(exc)})
                     continue
 
                 pkt_type = pkt.get("type")
-                if pkt_type == "LIST_USERS":
+                if pkt_type == LIST_USERS:
                     with clients_lock:
                         users = sorted(active_clients.keys())
-                    enqueue_json(out_plain_q, {"type": "USERS", "users": users})
-                elif pkt_type == "GET_PUBKEY":
+                    enqueue_json(out_plain_q, {"type": USERS, "users": users})
+                elif pkt_type == GET_PUBKEY:
                     target = pkt.get("username", "")
                     try:
                         pub_pem = load_public_key(target)
                         enqueue_json(out_plain_q, {
-                            "type": "PUBKEY",
+                            "type": PUBKEY,
                             "username": target,
                             "public_pem": b64e(pub_pem),
                         })
                     except (ValueError, FileNotFoundError) as exc:
-                        enqueue_json(out_plain_q, {"type": "ERROR", "reason": str(exc)})
-                elif pkt_type == "E2E_MSG":
+                        enqueue_json(out_plain_q, {"type": ERROR, "reason": str(exc)})
+                elif pkt_type == E2E_MSG:
                     relay_e2e_message(username, pkt, out_plain_q)
                 else:
-                    enqueue_json(out_plain_q, {"type": "ERROR", "reason": f"Unknown message type: {pkt_type}"})
+                    enqueue_json(out_plain_q, {"type": ERROR, "reason": f"Unknown message type: {pkt_type}"})
 
-        start_record_writer(conn, out_cipher_q)
         threading.Thread(target=plaintext_router, daemon=True).start()
 
         # --- Step 4: Main Inbound Socket Loop ---
@@ -178,7 +245,11 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes) -> N
             with clients_lock:
                 active_clients.pop(username, None)
             print(f"[DISCONNECT] '{username}' disconnected.")
+        # Stop the outbound pipeline from its head so queued replies (e.g. AUTH_FAIL)
+        # are still encrypted and sent before the socket closes.
         out_plain_q.put(None)
+        if writer is not None:
+            writer.join(timeout=2)
         out_cipher_q.put(None)
         in_cipher_q.put(None)
         in_plain_q.put(None)

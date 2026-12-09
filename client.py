@@ -6,12 +6,25 @@ import threading
 from crypto_modules.auth import load_user_private_key, register_user
 from crypto_modules.block_cipher import decrypt_aes, encrypt_aes
 from crypto_modules.hashing import sha256_digest, verify_sha256
+from crypto_modules.key_exchange import (
+    derive_session_keys,
+    new_ephemeral,
+    new_nonce,
+    transcript_hash,
+)
 from crypto_modules.key_manager import (
     generate_session_key,
     unwrap_session_key,
     wrap_session_key,
 )
+from crypto_modules.signatures import sign_pss, verify_pss
 from protocol import (
+    AUTH,
+    AUTH_OK,
+    CLIENT_SIG_LABEL,
+    HELLO,
+    SERVER_HELLO,
+    ProtocolError,
     b64d,
     b64e,
     decode_json,
@@ -27,6 +40,53 @@ from worker import DecryptionWorker, EncryptionWorker
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 9000
 SERVER_PUB_PATH = "keys/server_pub.pem"
+
+
+class HandshakeError(Exception):
+    """The server could not be authenticated or broke the handshake protocol."""
+
+
+def perform_handshake(sock: socket.socket, sock_file, server_pub_pem: bytes) -> tuple[bytes, bytes, bytes]:
+    """Client side of the signed ECDH handshake. Returns (k_c2s, k_s2c, h).
+
+    Sends HELLO with a fresh P-256 key and nonce, checks the server's RSA-PSS
+    signature over the transcript hash h with the server's known public key, then
+    derives the per-direction AES keys. The ephemeral private key is dropped on return.
+    """
+    eph_priv, client_eph = new_ephemeral()
+    client_nonce = new_nonce()
+    send_json(sock, {"type": HELLO, "client_eph": b64e(client_eph), "client_nonce": b64e(client_nonce)})
+
+    try:
+        resp = recv_json(sock_file)
+        if not resp or resp.get("type") != SERVER_HELLO:
+            raise HandshakeError(f"Expected SERVER_HELLO, got {resp!r}.")
+        server_eph = b64d(resp.get("server_eph"))
+        server_nonce = b64d(resp.get("server_nonce"))
+        server_sig = b64d(resp.get("server_sig"))
+    except ProtocolError as exc:
+        raise HandshakeError(f"Malformed SERVER_HELLO: {exc}") from exc
+
+    h = transcript_hash(client_eph, client_nonce, server_eph, server_nonce)
+    if not verify_pss(server_pub_pem, h, server_sig):
+        raise HandshakeError("Server signature check failed: this is not the server whose key you have.")
+    try:
+        k_c2s, k_s2c = derive_session_keys(eph_priv, server_eph, client_nonce, server_nonce, h)
+    except ValueError as exc:
+        raise HandshakeError(f"Bad server key share: {exc}") from exc
+    del eph_priv
+    return k_c2s, k_s2c, h
+
+
+def build_auth(username: str, password: str, own_private_pem: bytes, h: bytes) -> dict:
+    """AUTH payload: the password plus an RSA-PSS signature over h || "client",
+    which proves this client holds the user's private key for this connection only."""
+    return {
+        "type": AUTH,
+        "username": username,
+        "password": password,
+        "client_sig": b64e(sign_pss(own_private_pem, h + CLIENT_SIG_LABEL)),
+    }
 
 
 def build_e2e_envelope(recipient: str, text: str, recipient_pub_pem: bytes) -> dict:
@@ -79,6 +139,13 @@ def main() -> None:
             return
         print(f"[OK] User '{username}' registered and keys generated.\n")
 
+    # The private key is needed to sign the handshake, so unlock it before connecting.
+    try:
+        own_private_pem = load_user_private_key(username, password)
+    except (ValueError, FileNotFoundError):
+        print("[ERROR] Wrong password, or no local key for this user (register first).")
+        return
+
     with open(SERVER_PUB_PATH, "rb") as f:
         server_pub_pem = f.read()
 
@@ -86,38 +153,47 @@ def main() -> None:
     sock.connect((SERVER_HOST, SERVER_PORT))
     sock_file = sock.makefile("rb")
 
-    # --- Step 1: Generate & Wrap Ephemeral AES Session Key ---
-    session_key = generate_session_key()
-    wrapped_key = wrap_session_key(session_key, server_pub_pem)
-    send_json(sock, {
-        "type": "KEY_EXCHANGE",
-        "encrypted_key": b64e(wrapped_key),
-    })
-
-    ready_resp = recv_json(sock_file)
-    if not ready_resp or ready_resp.get("type") != "READY":
-        print("[ERROR] Key exchange failed.")
+    # --- Step 1: Signed ECDH handshake ---
+    try:
+        k_c2s, k_s2c, h = perform_handshake(sock, sock_file, server_pub_pem)
+    except (HandshakeError, OSError) as exc:
+        print(f"[ERROR] Handshake failed: {exc}")
         sock.close()
         return
 
-    # --- Step 2: Start Encryption & Decryption Workers ---
+    # --- Step 2: Start Encryption & Decryption Workers (one key per direction) ---
     out_plain_q: queue.Queue = queue.Queue()
     out_cipher_q: queue.Queue = queue.Queue()
     in_cipher_q: queue.Queue = queue.Queue()
     in_plain_q: queue.Queue = queue.Queue()
 
-    EncryptionWorker(session_key, out_plain_q, out_cipher_q).start()
-    DecryptionWorker(session_key, in_cipher_q, in_plain_q,
+    EncryptionWorker(k_c2s, out_plain_q, out_cipher_q).start()
+    DecryptionWorker(k_s2c, in_cipher_q, in_plain_q,
                      on_violation=lambda: shutdown_socket(sock)).start()
 
     start_record_writer(sock, out_cipher_q)
 
-    # --- Step 3: Send Auth Credentials ---
-    out_plain_q.put(encode_json({"type": "AUTH", "username": username, "password": password}))
+    def socket_receiver():
+        try:
+            read_records(sock_file, in_cipher_q)
+        except (OSError, ValueError):
+            pass
+        print("\n[INFO] Server closed connection.")
+        in_cipher_q.put(None)
 
-    auth_resp = recv_json(sock_file)
-    if not auth_resp or auth_resp.get("type") != "AUTH_OK":
-        print(f"[ERROR] Authentication failed: {auth_resp}")
+    threading.Thread(target=socket_receiver, daemon=True).start()
+
+    # --- Step 3: Encrypted authentication (password + signature) ---
+    out_plain_q.put(encode_json(build_auth(username, password, own_private_pem, h)))
+
+    try:
+        raw = in_plain_q.get(timeout=15)
+        auth_resp = decode_json(raw) if raw is not None else None
+    except (queue.Empty, ValueError):
+        auth_resp = None
+    if not auth_resp or auth_resp.get("type") != AUTH_OK:
+        reason = auth_resp.get("reason") if auth_resp else "no answer from server"
+        print(f"[ERROR] Authentication failed: {reason}")
         out_plain_q.put(None)
         out_cipher_q.put(None)
         in_cipher_q.put(None)
@@ -125,7 +201,6 @@ def main() -> None:
         sock.close()
         return
 
-    own_private_pem = load_user_private_key(username, password)
     peer_pubkeys: dict[str, bytes] = {}
     pubkey_cond = threading.Condition()
     last_error: list[str | None] = [None]
@@ -154,13 +229,6 @@ def main() -> None:
             if not deadline:
                 raise TimeoutError(f"Timed out fetching public key for '{target}'.")
             raise ValueError(f"Could not fetch public key for '{target}'.")
-
-    def socket_receiver():
-        try:
-            read_records(sock_file, in_cipher_q)
-        except (OSError, ValueError):
-            pass
-        print("\n[INFO] Server closed connection.")
 
     def inbound_handler():
         while True:
@@ -195,7 +263,6 @@ def main() -> None:
                 except (ValueError, KeyError, TypeError) as exc:
                     print(f"\r[TAMPER ALERT] Failed to decrypt E2E message: {exc}\n> ", end="", flush=True)
 
-    threading.Thread(target=socket_receiver, daemon=True).start()
     threading.Thread(target=inbound_handler, daemon=True).start()
 
     # --- Step 4: Interactive Input Loop ---

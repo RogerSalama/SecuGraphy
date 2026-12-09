@@ -138,6 +138,14 @@ class TestWorkers(unittest.TestCase):
         a, b = self._encrypt_many([b"one", b"two"])
         self._assert_violation([b, a], [])
 
+    def test_failed_tag_is_fatal_on_live_connection(self):
+        good, = self._encrypt_many([b"one"])
+        bad = (good[0], good[1], good[2], bytes(16))
+        closed = []
+        dec, out, err = self._decrypt_items([bad, good], on_violation=lambda: closed.append(True))
+        self.assertEqual((out, closed, dec.tamper_count), ([], [True], 1))
+        self.assertFalse(dec.is_alive())
+
     def test_no_plaintext_hash_on_the_wire(self):
         from crypto_modules.hashing import sha256_digest
         item = self._encrypt_one(b"password123")

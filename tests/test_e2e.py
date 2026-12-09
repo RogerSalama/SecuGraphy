@@ -4,19 +4,37 @@ import queue
 import socket
 import tempfile
 import threading
+import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 
 import server
-from client import build_e2e_envelope, decrypt_e2e_envelope
+from client import (
+    HandshakeError,
+    build_auth,
+    build_e2e_envelope,
+    decrypt_e2e_envelope,
+    perform_handshake,
+)
 from protocol import packet_to_record, record_to_packet, recv_json, send_json
 from crypto_modules import auth
 from crypto_modules.asymmetric import generate_rsa_keypair
-from crypto_modules.key_manager import generate_session_key, wrap_session_key
 from worker import DecryptionWorker, EncryptionWorker
 
 TIMEOUT = 5
+
+
+class _RecordingSocket:
+    """Wraps a socket and keeps a copy of every sendall() payload."""
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self.sent: list[bytes] = []
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.append(data)
+        self.sock.sendall(data)
 
 
 class _TestClient:
@@ -29,14 +47,7 @@ class _TestClient:
         self.sock.connect((host, port))
         self.sock_file = self.sock.makefile("rb")
 
-        session_key = generate_session_key()
-        wrapped = wrap_session_key(session_key, server_pub_pem)
-        send_json(self.sock, {
-            "type": "KEY_EXCHANGE",
-            "encrypted_key": base64.b64encode(wrapped).decode("ascii"),
-        })
-        ready = recv_json(self.sock_file)
-        assert ready and ready.get("type") == "READY"
+        k_c2s, k_s2c, h = perform_handshake(self.sock, self.sock_file, server_pub_pem)
 
         self.out_plain_q: queue.Queue = queue.Queue()
         self.out_cipher_q: queue.Queue = queue.Queue()
@@ -44,18 +55,16 @@ class _TestClient:
         self.in_plain_q: queue.Queue = queue.Queue()
         self.received: queue.Queue = queue.Queue()
 
-        EncryptionWorker(session_key, self.out_plain_q, self.out_cipher_q).start()
-        DecryptionWorker(session_key, self.in_cipher_q, self.in_plain_q).start()
+        EncryptionWorker(k_c2s, self.out_plain_q, self.out_cipher_q).start()
+        DecryptionWorker(k_s2c, self.in_cipher_q, self.in_plain_q).start()
 
         threading.Thread(target=self._sender, daemon=True).start()
-        self.out_plain_q.put(
-            json.dumps({"type": "AUTH", "username": username, "password": password}).encode("utf-8")
-        )
-        auth_resp = recv_json(self.sock_file)
-        assert auth_resp and auth_resp.get("type") == "AUTH_OK"
-
         threading.Thread(target=self._receiver, daemon=True).start()
         threading.Thread(target=self._decoder, daemon=True).start()
+
+        self.send_ctrl(build_auth(username, password, self.own_priv_pem, h))
+        auth_resp = self.received.get(timeout=TIMEOUT)
+        assert auth_resp.get("type") == "AUTH_OK", auth_resp
 
     def _sender(self) -> None:
         while True:
@@ -207,31 +216,51 @@ class TestEndToEndMessaging(unittest.TestCase):
         with self.assertRaises(ValueError):
             decrypt_e2e_envelope(env, bob_priv)
 
+    def _raw_login(self, username: str, password: str, server_pub_pem=None, priv_pem=None):
+        """Handshakes and sends one AUTH on a fresh socket.
+
+        Returns (sock, sock_file, k_s2c, hello_line, auth_line) so tests can read
+        the reply or replay the captured lines.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(TIMEOUT)
+        sock.connect(("127.0.0.1", self.port))
+        sock_file = sock.makefile("rb")
+        wire = _RecordingSocket(sock)  # records exactly what goes on the wire
+        k_c2s, k_s2c, h = perform_handshake(wire, sock_file, server_pub_pem or self.server_pub_pem)
+        priv = priv_pem or auth.load_user_private_key(username, password)
+        out_p, out_c = queue.Queue(), queue.Queue()
+        enc = EncryptionWorker(k_c2s, out_p, out_c)
+        enc.start()
+        out_p.put(json.dumps(build_auth(username, password, priv, h)).encode("utf-8"))
+        send_json(wire, record_to_packet(out_c.get(timeout=TIMEOUT)))
+        out_p.put(None)
+        enc.join(TIMEOUT)
+        return sock, sock_file, k_s2c, wire.sent[0], wire.sent[1]
+
+    def _read_reply(self, sock_file, k_s2c) -> dict | None:
+        """Decrypts the first record the server sends, or None if it closed/sent nothing valid."""
+        try:
+            pkt = recv_json(sock_file)
+        except OSError:
+            return None
+        if pkt is None:
+            return None
+        in_c, in_p = queue.Queue(), queue.Queue()
+        dec = DecryptionWorker(k_s2c, in_c, in_p)
+        dec.start()
+        in_c.put(packet_to_record(pkt))
+        in_c.put(None)
+        raw = in_p.get(timeout=TIMEOUT)
+        return json.loads(raw.decode("utf-8")) if raw is not None else None
+
     def test_duplicate_login_rejected(self) -> None:
         alice = self._connect("alice", "pw-alice")
 
         # Second connection with the same username should get AUTH_FAIL.
-        sock2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock2.connect(("127.0.0.1", self.port))
-        sock2_file = sock2.makefile("rb")
+        sock2, sock2_file, k_s2c, _, _ = self._raw_login("alice", "pw-alice")
         try:
-            sk2 = generate_session_key()
-            send_json(sock2, {
-                "type": "KEY_EXCHANGE",
-                "encrypted_key": base64.b64encode(wrap_session_key(sk2, self.server_pub_pem)).decode("ascii"),
-            })
-            ready = recv_json(sock2_file)
-            self.assertEqual(ready["type"], "READY")
-
-            out_p, out_c = queue.Queue(), queue.Queue()
-            enc = EncryptionWorker(sk2, out_p, out_c)
-            enc.start()
-            out_p.put(json.dumps({"type": "AUTH", "username": "alice", "password": "pw-alice"}).encode("utf-8"))
-            send_json(sock2, record_to_packet(out_c.get(timeout=TIMEOUT)))
-            out_p.put(None)
-            enc.join(TIMEOUT)
-
-            auth_resp = recv_json(sock2_file)
+            auth_resp = self._read_reply(sock2_file, k_s2c)
             self.assertEqual(auth_resp["type"], "AUTH_FAIL")
             self.assertIn("already logged in", auth_resp["reason"])
         finally:
@@ -241,6 +270,56 @@ class TestEndToEndMessaging(unittest.TestCase):
         alice.send_ctrl({"type": "LIST_USERS"})
         users_pkt = alice.received.get(timeout=TIMEOUT)
         self.assertEqual(users_pkt["users"], ["alice"])
+
+    def test_replayed_login_is_rejected(self) -> None:
+        # Record a real login's HELLO and AUTH lines, then replay them on a new connection.
+        sock, sock_file, k_s2c, hello_line, auth_line = self._raw_login("alice", "pw-alice")
+        self.assertEqual(self._read_reply(sock_file, k_s2c)["type"], "AUTH_OK")
+        sock_file.close()
+        sock.close()
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:  # wait until the server notices the real user left
+            with server.clients_lock:
+                if "alice" not in server.active_clients:
+                    break
+            time.sleep(0.02)
+        with server.clients_lock:
+            self.assertNotIn("alice", server.active_clients)
+
+        replay = socket.create_connection(("127.0.0.1", self.port), timeout=TIMEOUT)
+        replay_file = replay.makefile("rb")
+        try:
+            with redirect_stderr(StringIO()) as err:
+                replay.sendall(hello_line)
+                server_hello = recv_json(replay_file)
+                self.assertEqual(server_hello["type"], "SERVER_HELLO")  # fresh server_eph
+                replay.sendall(auth_line)
+                # The server cannot decrypt the old AUTH under the new keys: no AUTH_OK, just a close.
+                try:
+                    reply = recv_json(replay_file)
+                except OSError:
+                    reply = None
+            self.assertIsNone(reply)
+            self.assertIn("TAMPER ALERT", err.getvalue())
+            with server.clients_lock:
+                self.assertNotIn("alice", server.active_clients)
+        finally:
+            replay.close()
+
+    def test_client_refuses_wrong_server_key(self) -> None:
+        _, impostor_pub = generate_rsa_keypair()
+        with self.assertRaises(HandshakeError):
+            self._raw_login("alice", "pw-alice", server_pub_pem=impostor_pub)
+
+    def test_correct_password_with_wrong_user_key_rejected(self) -> None:
+        bob_priv = auth.load_user_private_key("bob", "pw-bob")
+        with redirect_stdout(StringIO()):
+            sock, sock_file, k_s2c, _, _ = self._raw_login("alice", "pw-alice", priv_pem=bob_priv)
+            try:
+                reply = self._read_reply(sock_file, k_s2c)
+            finally:
+                sock.close()
+        self.assertEqual(reply["type"], "AUTH_FAIL")
 
 
 if __name__ == "__main__":
