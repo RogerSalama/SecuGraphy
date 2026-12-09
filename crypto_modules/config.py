@@ -58,6 +58,8 @@ SALT_LEN = 16
 
 # How many times PBKDF2 repeats its hashing to turn a password into a key. Each login or
 # key unlock costs this much work, which makes guessing passwords by brute force slow.
-# Allowed: any; higher = slower and stronger (100,000+ is reasonable today).
+# Allowed: any; higher = slower and stronger. 600,000 follows the OWASP recommendation
+# for PBKDF2-HMAC-SHA256.
 # BREAKS SAVED FILES and all stored password hashes (every login would fail).
-PBKDF2_ITERATIONS = 100_000
+# Raised from 100,000: delete keys/ and register again after upgrading.
+PBKDF2_ITERATIONS = 600_000
