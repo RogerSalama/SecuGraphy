@@ -144,6 +144,7 @@ class TestEndToEndMessaging(unittest.TestCase):
         self.srv.close()
         with server.clients_lock:
             server.active_clients.clear()
+        server.login_throttle.reset()
         auth.KEYS_DIR = self._orig_keys_dir
         self.tmp.cleanup()
 
@@ -320,6 +321,63 @@ class TestEndToEndMessaging(unittest.TestCase):
             finally:
                 sock.close()
         self.assertEqual(reply["type"], "AUTH_FAIL")
+
+
+    def _assert_closed_by_server(self, sock: socket.socket) -> None:
+        sock.settimeout(TIMEOUT)
+        try:
+            data = sock.recv(1024)
+        except ConnectionResetError:
+            data = b""
+        self.assertEqual(data, b"")
+
+    def test_oversized_line_closes_connection(self) -> None:
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=TIMEOUT)
+        try:
+            with redirect_stdout(StringIO()) as out:
+                try:
+                    sock.sendall(b"x" * (1024 * 1024))
+                except OSError:
+                    pass  # the server may close while we are still sending
+                self._assert_closed_by_server(sock)
+            self.assertIn("ProtocolError", out.getvalue())
+        finally:
+            sock.close()
+
+    def test_idle_unauthenticated_connection_dropped(self) -> None:
+        orig = server.AUTH_TIMEOUT
+        server.AUTH_TIMEOUT = 0.5
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=TIMEOUT)
+        try:
+            with redirect_stdout(StringIO()) as out:
+                self._assert_closed_by_server(sock)
+            self.assertIn("timed out", out.getvalue())
+        finally:
+            server.AUTH_TIMEOUT = orig
+            sock.close()
+
+    def test_repeated_wrong_passwords_are_throttled(self) -> None:
+        priv = auth.load_user_private_key("alice", "pw-alice")
+        reasons = []
+        with redirect_stdout(StringIO()):
+            for _ in range(server.MAX_FAILED_LOGINS + 1):
+                sock, sock_file, k_s2c, _, _ = self._raw_login("alice", "wrong-password", priv_pem=priv)
+                try:
+                    reasons.append(self._read_reply(sock_file, k_s2c)["reason"])
+                finally:
+                    sock_file.close()
+                    sock.close()
+            # Even the right password is refused, unchecked, during the lockout.
+            sock, sock_file, k_s2c, _, _ = self._raw_login("alice", "pw-alice")
+            try:
+                locked = self._read_reply(sock_file, k_s2c)
+            finally:
+                sock_file.close()
+                sock.close()
+        self.assertEqual(reasons[:server.MAX_FAILED_LOGINS], ["Invalid credentials"] * server.MAX_FAILED_LOGINS)
+        self.assertIn("Too many failed logins", reasons[-1])
+        self.assertEqual(locked["type"], "AUTH_FAIL")
+        self.assertIn("Too many failed logins", locked["reason"])
 
 
 if __name__ == "__main__":
