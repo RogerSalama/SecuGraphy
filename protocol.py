@@ -37,6 +37,7 @@ import base64
 import json
 import queue
 import socket
+import sys
 import threading
 
 # Longest accepted line, in bytes. A peer that sends more is cut off instead of
@@ -145,11 +146,26 @@ def decode_json(raw: bytes) -> dict:
 
 
 def shutdown_socket(sock: socket.socket) -> None:
-    """Closes both directions so blocked readers wake up. Safe to call twice."""
+    """Closes both directions so blocked readers wake up. Safe to call twice.
+
+    On Windows, shutdown() sends FIN but does not wake a thread already blocked
+    in recv() on the same socket; that thread waits until the peer hangs up, so a
+    peer that stays connected after a tamper alert would keep its session (and
+    its username) alive. Closing the OS handle does wake it, with an OSError.
+    On POSIX shutdown() is enough, and closing a descriptor another thread is
+    reading would be unsafe (the number can be reused), so it is left open.
+    """
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
+    if sys.platform == "win32" and sock.fileno() != -1:
+        try:
+            # detach() hands over the handle without touching makefile() reference
+            # counts; closing that bare handle releases it immediately.
+            socket.socket(fileno=sock.detach()).close()
+        except OSError:
+            pass
 
 
 def start_record_writer(sock: socket.socket, out_cipher_q: queue.Queue) -> threading.Thread:
