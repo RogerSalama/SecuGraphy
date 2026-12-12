@@ -24,3 +24,8 @@ def encrypt_rsa(public_pem: bytes, data: bytes) -> bytes:
 def decrypt_rsa(private_pem: bytes, ciphertext: bytes) -> bytes:
     """RSA-OAEP decrypt. Raises ValueError on wrong key or tampered ciphertext."""
     return _oaep(private_pem).decrypt(ciphertext)
+
+
+def public_from_private(private_pem: bytes) -> bytes:
+    """Returns the public PEM that belongs to private_pem."""
+    return RSA.import_key(private_pem).publickey().export_key()

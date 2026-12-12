@@ -4,11 +4,11 @@ Constants only, no imports: every crypto module may import this file
 without breaking the layer rules. Changing a value here changes it everywhere.
 
 !!! WARNING: pick these values once and do not change them after real keys exist.
-Every *_priv.enc file in keys/ is laid out as  [salt][nonce][tag][ciphertext]
+Every *_priv.enc file (server_data/, client_data/<user>/) is laid out as  [salt][nonce][tag][ciphertext]
 using the sizes below. If a value marked "BREAKS SAVED FILES" changes, files saved
 earlier are read at the wrong byte offsets (or with a different key) and fail with
 "MAC check failed", which looks exactly like a wrong password.
-Fix after such a change: delete keys/ and register users again.
+Fix after such a change: delete server_data/ and client_data/ and register users again.
 Client and server must always run with the same config.py.
 """
 
@@ -61,5 +61,5 @@ SALT_LEN = 16
 # Allowed: any; higher = slower and stronger. 600,000 follows the OWASP recommendation
 # for PBKDF2-HMAC-SHA256.
 # BREAKS SAVED FILES and all stored password hashes (every login would fail).
-# Raised from 100,000: delete keys/ and register again after upgrading.
+# Raised from 100,000: delete server_data/ and client_data/ and register again.
 PBKDF2_ITERATIONS = 600_000

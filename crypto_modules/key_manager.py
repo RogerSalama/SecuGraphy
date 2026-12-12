@@ -30,7 +30,7 @@ def unwrap_session_key(wrapped_key: bytes, own_private_pem: bytes) -> bytes:
     return session_key
 
 
-# --- Private keys at rest (password-protected files in keys/) ---
+# --- Private keys at rest (password-protected files in server_data/ and client_data/) ---
 
 def save_encrypted_private_key(filepath: str, private_pem: bytes, password: str) -> None:
     """Encrypts private_pem with a password-derived AES key and writes salt|nonce|tag|ciphertext."""

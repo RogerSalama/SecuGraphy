@@ -4,30 +4,37 @@ import tempfile
 import unittest
 
 from crypto_modules import auth
+from crypto_modules.asymmetric import generate_rsa_keypair
 from crypto_modules.config import SALT_LEN
 from crypto_modules.hashing import derive_key
-from crypto_modules.key_manager import load_encrypted_private_key
+from crypto_modules.key_directory import make_key_record, sign_key_record, verify_key_record
 
 
 class TestAuth(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # RSA keygen is slow: register alice once for the whole class.
+        # RSA keygen is slow: make the keys once for the whole class.
         cls.tmp = tempfile.TemporaryDirectory()
-        cls._orig_keys_dir = auth.KEYS_DIR
-        auth.KEYS_DIR = cls.tmp.name
-        auth.register_user("alice", "hunter2!!")
+        cls._orig_data_dir = auth.DATA_DIR
+        auth.DATA_DIR = cls.tmp.name
+        cls.server_priv, cls.server_pub = generate_rsa_keypair()
+        cls.alice_priv, cls.alice_pub = generate_rsa_keypair()
+        cls._register("alice", "hunter2!!", cls.alice_pub)
 
     @classmethod
     def tearDownClass(cls):
-        auth.KEYS_DIR = cls._orig_keys_dir
+        auth.DATA_DIR = cls._orig_data_dir
         cls.tmp.cleanup()
 
-    def _path(self, name):
-        return os.path.join(self.tmp.name, name)
+    @classmethod
+    def _register(cls, username, password, public_pem=None):
+        public_pem = public_pem or cls.alice_pub
+        record = make_key_record(username, public_pem) if auth.is_valid_username(username) else {}
+        sig = sign_key_record(cls.server_priv, record)
+        auth.register_user(username, password, public_pem, record, sig)
 
     def _users(self):
-        with open(self._path("users.json"), encoding="utf-8") as f:
+        with open(os.path.join(self.tmp.name, "users.json"), encoding="utf-8") as f:
             return json.load(f)
 
     def test_register_writes_salted_pbkdf2_record(self):
@@ -37,16 +44,20 @@ class TestAuth(unittest.TestCase):
         self.assertEqual(bytes.fromhex(record["hash"]), derive_key("hunter2!!", salt))
         self.assertNotIn("hunter2!!", json.dumps(self._users()))  # no plaintext password
 
-    def test_register_creates_key_files(self):
-        with open(self._path("alice_pub.pem"), "rb") as f:
-            self.assertTrue(f.read().startswith(b"-----BEGIN PUBLIC KEY-----"))
-        priv = load_encrypted_private_key(self._path("alice_priv.enc"), "hunter2!!")
-        self.assertTrue(priv.startswith(b"-----BEGIN RSA PRIVATE KEY-----"))
+    def test_register_stores_public_key_and_signed_record_only(self):
+        pub, record, sig = auth.load_key_record("alice")
+        self.assertEqual(pub, self.alice_pub)
+        self.assertEqual(auth.load_public_key("alice"), self.alice_pub)
+        self.assertTrue(verify_key_record(self.server_pub, "alice", pub, record, sig))
+        # The server never stores a private key: there is nothing but users.json.
+        self.assertEqual(os.listdir(self.tmp.name), ["users.json"])
+        self.assertNotIn("PRIVATE", json.dumps(self._users()))
 
-    def test_key_file_salt_differs_from_password_salt(self):
-        with open(self._path("alice_priv.enc"), "rb") as f:
-            file_salt = f.read()[:SALT_LEN]
-        self.assertNotEqual(file_salt.hex(), self._users()["alice"]["salt"])
+    def test_load_key_record_unknown_or_invalid_user(self):
+        with self.assertRaises(FileNotFoundError):
+            auth.load_key_record("nobody")
+        with self.assertRaises(ValueError):
+            auth.load_public_key("../alice")
 
     def test_verify_correct_password(self):
         self.assertTrue(auth.verify_user("alice", "hunter2!!"))
@@ -64,18 +75,18 @@ class TestAuth(unittest.TestCase):
 
     def test_duplicate_registration_rejected(self):
         with self.assertRaises(ValueError):
-            auth.register_user("alice", "other-password")
+            self._register("alice", "other-password")
         self.assertTrue(auth.verify_user("alice", "hunter2!!"))  # original untouched
 
     def test_invalid_usernames_rejected(self):
-        for bad in ("", "../evil", "a/b", "a\\b", "c:x", "server", "x" * 33, "with space"):
-            with self.assertRaises(ValueError):
-                auth.register_user(bad, "long-enough-pw")
+        for bad in ("", "../evil", "a/b", "a\\b", "c:x", "server", "x" * 33, "with space", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self._register(bad, "long-enough-pw")
 
     def test_short_password_rejected(self):
-        for pwd in ("", "1234567"):
-            with self.assertRaises(ValueError):
-                auth.register_user("bob", pwd)
+        for pwd in ("", "1234567", None):
+            with self.subTest(pwd=pwd), self.assertRaises(ValueError):
+                self._register("bob", pwd)
         self.assertFalse(auth.user_exists("bob"))
 
     def test_user_exists(self):
@@ -83,10 +94,22 @@ class TestAuth(unittest.TestCase):
         self.assertFalse(auth.user_exists("nobody"))
 
     def test_same_password_different_hashes(self):
-        auth.register_user("carol", "hunter2!!")
+        self._register("carol", "hunter2!!")
         users = self._users()
         self.assertNotEqual(users["alice"]["salt"], users["carol"]["salt"])
         self.assertNotEqual(users["alice"]["hash"], users["carol"]["hash"])
+
+    def test_change_password(self):
+        self._register("dave", "old-password")
+        with self.assertRaises(auth.WrongPasswordError):
+            auth.change_password("dave", "not-the-password", "new-password")
+        with self.assertRaises(ValueError):
+            auth.change_password("dave", "old-password", "short")
+        self.assertTrue(auth.verify_user("dave", "old-password"))
+        auth.change_password("dave", "old-password", "new-password")
+        self.assertTrue(auth.verify_user("dave", "new-password"))
+        self.assertFalse(auth.verify_user("dave", "old-password"))
+        self.assertEqual(auth.load_key_record("dave")[0], self.alice_pub)  # key untouched
 
 
 if __name__ == "__main__":

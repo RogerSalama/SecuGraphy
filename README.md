@@ -52,13 +52,22 @@ python client.py                      # or: python client.py --host <server-ip> 
 python test_suite.py
 ```
 
-Passwords are read without echo and must be at least 8 characters. If you have `keys/` files from before the 600,000-round PBKDF2 change, delete `keys/` and register again.
+Passwords are read without echo and must be at least 8 characters. The server keeps its data in `server_data/` and each client in `client_data/<username>/` (both can be moved with `--data-dir`), so client and server can run on different machines. Data from older versions in `keys/` is not used: register again.
 
-Once connected, each client unlocks its own RSA-2048 private key (`keys/<username>_priv.enc`) and communicates using 1-to-1 end-to-end encryption (the server acts as a blind relay and cannot decrypt messages):
+**First connection.** The server prints its key fingerprint at startup. A client that has never seen this server shows the fingerprint it received and asks you to confirm that it matches; the key is then pinned in `known_servers.json`, and any later different key stops the connection with a warning.
+
+**Registration** happens over the network: the client generates the RSA-2048 keypair, keeps the private key (encrypted with your password) in `client_data/<username>/`, and sends only the public key with a signature proving it holds the private key. The server stores the password hash and the public key and returns a key record it signed.
+
+Once connected, each client communicates using 1-to-1 end-to-end encryption (the server acts as a blind relay and cannot decrypt messages):
 - `/users` — list online users
 - `/to <username>` — set active recipient for subsequent messages
 - `@<username> <message>` — send a direct E2E-encrypted message to `<username>`
-- `/quit` — disconnect
+- `/fingerprint` — show your own key fingerprint
+- `/verify <username>` — show a safety code; compare it with `<username>` in person or by phone
+- `/keys` — list the keys you have pinned
+- `/trust <username>` — accept a user's new key after a key-change warning (messages to them are blocked until then)
+- `/passwd` — change your password on the server and re-encrypt your local private key
+- `/help`, `/quit`
 
 ---
 
@@ -75,8 +84,11 @@ Secugraphy/
 │   ├── signatures.py            # Module 2b: RSA-PSS signatures (SHA-256)
 │   ├── key_exchange.py          # Module 4b: Ephemeral ECDH P-256 + HKDF-SHA256 channel keys
 │   ├── key_manager.py           # Module 4: Message-key wrapping & password-protected disk keystore
-│   └── auth.py                  # Module 5: Salted password registration & user authentication
-├── keys/                        # Local keystore: users.json, public keys (*_pub.pem), encrypted private keys (*_priv.enc)
+│   ├── key_directory.py         # Key fingerprints, server-signed key records, /verify safety codes
+│   └── auth.py                  # Module 5: Server-side user store (password hashes, public keys, key records)
+├── keystore.py                  # Client-side store: own keypair, pinned server keys, pinned peer keys
+├── server_data/                 # Created by the server (not in git): server keypair, users.json
+├── client_data/<username>/      # Created by each client (not in git): identity keypair, known_servers.json, known_keys.json
 ├── protocol.py                  # Shared wire format: JSON lines, MSG records, size limit, message types
 ├── worker.py                    # Multithreaded EncryptionWorker & DecryptionWorker (record layer with sequence numbers)
 ├── server.py                    # Module 6 (Host): Multi-client TCP server, handshake handler & message router
@@ -140,11 +152,17 @@ Secugraphy/
     * `save_encrypted_private_key(filepath: str, private_pem: bytes, password: str) -> None`: Derives a storage key via `derive_key()`, encrypts `private_pem` via `encrypt_aes()`, and writes `salt (16B) + nonce (16B) + tag (16B) + ciphertext` to `keys/`.
     * `load_encrypted_private_key(filepath: str, password: str) -> bytes`: Unpacks `salt`, `nonce`, `tag`, and `ciphertext`, re-derives the AES key, and returns decrypted `private_pem`.
 
-* **`crypto_modules/auth.py` — Module 5: Authentication**
-  * **What goes here:** User registration, credential storage (`keys/users.json`), and login verification.
+* **`crypto_modules/auth.py` — Module 5: Authentication (server side)**
+  * **What goes here:** The server's user store `server_data/users.json`: per user a salted PBKDF2 hash, the public key, and the server-signed key record. It never holds a private key.
   * **Key Functions:**
-    * `register_user(username: str, password: str) -> None`: Generates a 16-byte salt, stores `(salt, password_hash)` in `keys/users.json`, generates an RSA-2048 keypair, saves `keys/<username>_pub.pem`, and saves `keys/<username>_priv.enc`.
-    * `verify_user(username: str, password: str) -> bool`: Loads the user's salt and stored hash from `keys/users.json`, recomputes the PBKDF2 digest, and verifies equality in constant time.
+    * `register_user(username, password, public_pem, record, record_sig) -> None`: Stores `(salt, password_hash)`, the public key and its signed record. `server.py` has already checked the client's proof that it holds the private key.
+    * `verify_user(username: str, password: str) -> bool`: Recomputes the PBKDF2 digest and compares it in constant time.
+    * `change_password(username, old, new)`, `load_public_key(username)`, `load_key_record(username) -> (public_pem, record, record_sig)`.
+
+* **`crypto_modules/key_directory.py` — Key Directory**
+  * `fingerprint(public_pem)`: SHA-256 of the key's DER encoding. `canonical_json(obj)`: sorted keys, no spaces, so signer and verifier hash the same bytes.
+  * `make_key_record`, `sign_key_record`, `verify_key_record`: the record `{username, fingerprint, issued_at}` signed with RSA-PSS by the server; a client accepts another user's key only with a valid record for that name and that key.
+  * `safety_code(fp_a, fp_b)`: the 20-digit code `/verify` prints; the same on both sides.
 
 #### Root Application & Pipeline Layer
 
@@ -155,13 +173,13 @@ Secugraphy/
   * **What goes here:** `EncryptionWorker` and `DecryptionWorker` threads bridging plaintext and ciphertext queues. Each record carries a sequence number authenticated as EAX associated data; the receiver requires exactly `last + 1`. On a live connection a failed tag or a wrong sequence number closes the connection (`on_violation`).
 
 * **`server.py` — Module 6: TCP Server**
-  * **What goes here:** Multi-client TCP server (`--host`, `--port`, default `127.0.0.1:9000`). Unlocks `keys/server_priv.enc`, runs the server side of the signed ECDH handshake, checks the password and the user's signature, relays end-to-end envelopes without decrypting them, and enforces the limits: 10-second authentication timeout, 50 concurrent connections, 30-second lockout after 5 failed logins.
+  * **What goes here:** Multi-client TCP server (`--host`, `--port`, default `127.0.0.1:9000`). Unlocks `server_data/server_priv.enc` (`--data-dir`), prints its key fingerprint, answers `GET_SERVER_KEY`, handles `REGISTER` (checks the proof of key possession and signs the key record), runs the server side of the signed ECDH handshake, checks the password and the user's signature, relays end-to-end envelopes without decrypting them, and enforces the limits: 10-second authentication timeout, 50 concurrent connections, 30-second lockout after 5 failed logins.
 
 * **`client.py` — Module 6: TCP Client**
-  * **What goes here:** Terminal application. Registers users locally, runs the client side of the signed handshake (`perform_handshake`), signs the login (`build_auth`), and builds and opens end-to-end envelopes.
+  * **What goes here:** Terminal application. Pins the server key on first use (`fetch_server_key`, `confirm_server_key`), runs the client side of the signed handshake (`perform_handshake`), registers over the network (`build_register`, `check_register_ok`) or logs in (`build_auth`), checks every peer key against its signed record and the pins (`check_pubkey_packet`), and builds and opens end-to-end envelopes.
 
-* **`keys/` (Runtime Keystore Directory)**
-  * Holds `server_pub.pem`, `server_priv.enc`, `users.json`, and registered user key files (`<username>_pub.pem` and `<username>_priv.enc`).
+* **`keystore.py` — Client Store**
+  * `ClientStore(username, data_dir)`: the user's encrypted identity keypair, `known_servers.json` and `known_keys.json` (trust on first use, `KEY_NEW` / `KEY_MATCH` / `KEY_CHANGED`).
 
 ---
 
@@ -223,17 +241,17 @@ from .block_cipher import encrypt_aes
 
 ## Inter-Module Communication & End-to-End Data Flow
 
-### Stage 1: Offline Registration & At-Rest Key Protection
+### Stage 1: Registration over the Network & At-Rest Key Protection
 ```text
-User (username, password)
-  │
-  ▼
-auth.register_user()
-  ├──► hashing.derive_key(password, salt) ──► saves (salt, hash) to keys/users.json
-  ├──► asymmetric.generate_rsa_keypair()  ──► saves public key to keys/<user>_pub.pem
-  └──► key_manager.save_encrypted_private_key()
-         ├──► hashing.derive_key(password, file_salt)
-         └──► block_cipher.encrypt_aes(derived_key, private_pem) ──► keys/<user>_priv.enc
+client.py                                                        server.py
+  keystore.ClientStore.create_identity(password)
+    ├──► asymmetric.generate_rsa_keypair()
+    └──► key_manager.save_encrypted_private_key() ──► client_data/<user>/identity_priv.enc
+  (pin server key, then the signed handshake of Stage 2)
+  MSG[k_c2s] REGISTER {username, password, public_pem, client_sig} ──► check client_sig with public_pem
+                                                                     ├──► key_directory.make_key_record + sign_key_record
+                                                                     └──► auth.register_user ──► server_data/users.json
+  check_register_ok (record signed by the pinned key) ◄──── MSG[k_s2c] REGISTER_OK {record, record_sig}
 ```
 
 ### Stage 2: Signed ECDH Handshake and Login
@@ -243,7 +261,7 @@ Every connection starts with a station-to-station handshake (see `docs/figures/h
   client.py                                                         server.py
      │ 1. HELLO {client_eph (P-256), client_nonce}  ───────────────────► │
      │ ◄─────────── 2. SERVER_HELLO {server_eph, server_nonce, server_sig} │  server_sig = RSA-PSS(server key, h)
-     ├──► 3. verify server_sig with keys/server_pub.pem (stop on failure)
+     ├──► 3. verify server_sig with the pinned server key (stop on failure)
      ├──► 4. both sides: ECDH + HKDF-SHA256 -> k_c2s, k_s2c; ephemeral private keys discarded
      │ 5. MSG[k_c2s] AUTH {username, password, client_sig} ──────────────► │  client_sig = RSA-PSS(user key, h || "client")
      │                                                                   ├──► 6. PBKDF2 password check + verify client_sig
@@ -265,7 +283,7 @@ SENDER                                                   RECEIVER
 ```
 
 ### Stage 4: End-to-End Messages
-Inside the channel, a direct message is an `E2E_MSG` envelope: a fresh AES key encrypts the text and is wrapped with the recipient's RSA public key (fetched with `GET_PUBKEY`). The server forwards it unchanged and cannot read it. Phases 2 and 3 add server-signed key records, key pinning and RSA-PSS sender signatures (see `docs/SecuGraphy-fix-plan.md`).
+Inside the channel, a direct message is an `E2E_MSG` envelope: a fresh AES key encrypts the text and is wrapped with the recipient's RSA public key (fetched with `GET_PUBKEY`, and accepted only with a valid server-signed key record and a matching pin). The server forwards it unchanged and cannot read it. Phase 3 adds RSA-PSS sender signatures and replay protection to the envelope.
 
 ---
 
@@ -281,12 +299,13 @@ All packets are UTF-8 JSON objects terminated by `\n`, at most 64 KiB, with bina
    ```json
    {"type": "SERVER_HELLO", "server_eph": "<b64>", "server_nonce": "<b64>", "server_sig": "<b64 RSA-PSS>"}
    ```
+   Before `HELLO`, a client with no pinned key for this server may send `{"type": "GET_SERVER_KEY"}` and gets `{"type": "SERVER_KEY", "public_pem": "<b64>"}`; it pins the key only after the user confirms the fingerprint.
 3. **Record (every later packet, both directions):**
    ```json
    {"type": "MSG", "seq": 0, "nonce": "<b64 16B>", "ciphertext": "<b64>", "tag": "<b64 16B>"}
    ```
    There is no plaintext hash field: the EAX tag authenticates the record and its `seq`.
-4. **Decrypted record contents:** `AUTH {username, password, client_sig}`, `AUTH_OK`, `AUTH_FAIL {reason}`, `LIST_USERS`, `USERS {users}`, `GET_PUBKEY {username}`, `PUBKEY {username, public_pem}`, `E2E_MSG {to, from, wrapped_key, nonce, ciphertext, tag}`, `ERROR {reason}`.
+4. **Decrypted record contents:** `AUTH {username, password, client_sig}`, `REGISTER {username, password, public_pem, client_sig}`, `AUTH_OK`, `REGISTER_OK {record, record_sig}`, `AUTH_FAIL {reason}`, `LIST_USERS`, `USERS {users}`, `GET_PUBKEY {username}`, `PUBKEY {username, public_pem, record, record_sig}`, `PASSWD {old_password, new_password}`, `PASSWD_OK`, `PASSWD_FAIL {reason}`, `E2E_MSG {to, from, wrapped_key, nonce, ciphertext, tag}`, `ERROR {reason}`.
 
 ## What the server can still see
 

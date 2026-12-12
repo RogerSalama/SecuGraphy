@@ -14,17 +14,33 @@ from client import (
     HandshakeError,
     build_auth,
     build_e2e_envelope,
+    build_register,
+    check_pubkey_packet,
+    check_register_ok,
     decrypt_e2e_envelope,
+    fetch_server_key,
     perform_handshake,
 )
 from protocol import b64e, packet_to_record, record_to_packet, recv_json, send_json
 from crypto_modules import auth
 from crypto_modules.asymmetric import generate_rsa_keypair
+from crypto_modules.key_directory import make_key_record, sign_key_record
 from crypto_modules.block_cipher import encrypt_aes
 from crypto_modules.key_manager import generate_session_key, wrap_session_key
 from worker import DecryptionWorker, EncryptionWorker
 
 TIMEOUT = 5
+
+
+def _register_direct(server_priv_pem: bytes, username: str, password: str) -> tuple[bytes, bytes]:
+    """Registers a user straight into the server's store, as a REGISTER would.
+
+    Returns the user's (private_pem, public_pem); tests hold the private key the
+    way a real client's keystore would."""
+    priv_pem, pub_pem = generate_rsa_keypair()
+    record = make_key_record(username, pub_pem)
+    auth.register_user(username, password, pub_pem, record, sign_key_record(server_priv_pem, record))
+    return priv_pem, pub_pem
 
 
 class _RecordingSocket:
@@ -42,9 +58,10 @@ class _RecordingSocket:
 class _TestClient:
     """Minimal headless client for E2EE integration testing over loopback sockets."""
 
-    def __init__(self, host: str, port: int, server_pub_pem: bytes, username: str, password: str):
+    def __init__(self, host: str, port: int, server_pub_pem: bytes, username: str, password: str,
+                 priv_pem: bytes):
         self.username = username
-        self.own_priv_pem = auth.load_user_private_key(username, password)
+        self.own_priv_pem = priv_pem
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.connect((host, port))
         self.sock_file = self.sock.makefile("rb")
@@ -109,14 +126,15 @@ class _TestClient:
 
 class TestEndToEndMessaging(unittest.TestCase):
     def setUp(self) -> None:
-        self._orig_keys_dir = auth.KEYS_DIR
+        self._orig_data_dir = auth.DATA_DIR
         self.tmp = tempfile.TemporaryDirectory()
-        auth.KEYS_DIR = self.tmp.name
-
-        for user, pwd in (("alice", "pw-alice"), ("bob", "pw-bob-123"), ("charlie", "pw-charlie")):
-            auth.register_user(user, pwd)
+        auth.DATA_DIR = self.tmp.name
 
         self.server_priv_pem, self.server_pub_pem = generate_rsa_keypair()
+        self.keys: dict[str, tuple[bytes, bytes]] = {}
+        for user, pwd in (("alice", "pw-alice"), ("bob", "pw-bob-123"), ("charlie", "pw-charlie")):
+            self.keys[user] = _register_direct(self.server_priv_pem, user, pwd)
+
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.srv.bind(("127.0.0.1", 0))
         self.srv.listen()
@@ -147,11 +165,12 @@ class TestEndToEndMessaging(unittest.TestCase):
         with server.clients_lock:
             server.active_clients.clear()
         server.login_throttle.reset()
-        auth.KEYS_DIR = self._orig_keys_dir
+        auth.DATA_DIR = self._orig_data_dir
         self.tmp.cleanup()
 
     def _connect(self, username: str, password: str) -> _TestClient:
-        c = _TestClient("127.0.0.1", self.port, self.server_pub_pem, username, password)
+        c = _TestClient("127.0.0.1", self.port, self.server_pub_pem, username, password,
+                        self.keys[username][0])
         self.clients.append(c)
         return c
 
@@ -208,7 +227,7 @@ class TestEndToEndMessaging(unittest.TestCase):
 
     def test_tampered_e2e_envelope_rejected(self) -> None:
         bob_pub = auth.load_public_key("bob")
-        bob_priv = auth.load_user_private_key("bob", "pw-bob-123")
+        bob_priv = self.keys["bob"][0]
         env = build_e2e_envelope("bob", "authentic message", bob_pub)
         env["from"] = "alice"
 
@@ -224,7 +243,7 @@ class TestEndToEndMessaging(unittest.TestCase):
         # surface as ValueError (which client.inbound_handler catches), never as
         # AttributeError, which would kill the recipient's receiving thread.
         bob_pub = auth.load_public_key("bob")
-        bob_priv = auth.load_user_private_key("bob", "pw-bob-123")
+        bob_priv = self.keys["bob"][0]
         malformed_inners = [
             {"text": 42, "sha256": "00"},
             {"text": None, "sha256": "00"},
@@ -258,7 +277,7 @@ class TestEndToEndMessaging(unittest.TestCase):
         sock_file = sock.makefile("rb")
         wire = _RecordingSocket(sock)  # records exactly what goes on the wire
         k_c2s, k_s2c, h = perform_handshake(wire, sock_file, server_pub_pem or self.server_pub_pem)
-        priv = priv_pem or auth.load_user_private_key(username, password)
+        priv = priv_pem or self.keys[username][0]
         out_p, out_c = queue.Queue(), queue.Queue()
         enc = EncryptionWorker(k_c2s, out_p, out_c)
         enc.start()
@@ -342,7 +361,7 @@ class TestEndToEndMessaging(unittest.TestCase):
             self._raw_login("alice", "pw-alice", server_pub_pem=impostor_pub)
 
     def test_correct_password_with_wrong_user_key_rejected(self) -> None:
-        bob_priv = auth.load_user_private_key("bob", "pw-bob-123")
+        bob_priv = self.keys["bob"][0]
         with redirect_stdout(StringIO()):
             sock, sock_file, k_s2c, _, _ = self._raw_login("alice", "pw-alice", priv_pem=bob_priv)
             try:
@@ -386,7 +405,7 @@ class TestEndToEndMessaging(unittest.TestCase):
             sock.close()
 
     def test_repeated_wrong_passwords_are_throttled(self) -> None:
-        priv = auth.load_user_private_key("alice", "pw-alice")
+        priv = self.keys["alice"][0]
         reasons = []
         with redirect_stdout(StringIO()):
             for _ in range(server.MAX_FAILED_LOGINS + 1):
@@ -417,7 +436,7 @@ class _RawSession:
     """A logged-in connection driven by hand, so tests can capture, replay or
     reflect individual wire lines. Uses the real handshake and record layer."""
 
-    def __init__(self, port: int, server_pub_pem: bytes, username: str, password: str):
+    def __init__(self, port: int, server_pub_pem: bytes, username: str, password: str, priv: bytes):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
         self.sock_file = self.sock.makefile("rb")
         self.wire = _RecordingSocket(self.sock)
@@ -427,7 +446,6 @@ class _RawSession:
         EncryptionWorker(k_c2s, self._out_p, self._out_c).start()
         DecryptionWorker(k_s2c, self._in_c, self._in_p).start()
         self.received_lines: list[bytes] = []
-        priv = auth.load_user_private_key(username, password)
         self.send(build_auth(username, password, priv, h))
         reply = self.read()
         assert reply is not None and reply["type"] == "AUTH_OK", reply
@@ -467,7 +485,7 @@ class TestRecordLayerOnLiveConnection(unittest.TestCase):
     _accept_loop = TestEndToEndMessaging._accept_loop
 
     def _session(self, username="alice", password="pw-alice") -> _RawSession:
-        s = _RawSession(self.port, self.server_pub_pem, username, password)
+        s = _RawSession(self.port, self.server_pub_pem, username, password, self.keys[username][0])
         self.addCleanup(s.close)
         return s
 
@@ -528,3 +546,108 @@ class TestRecordLayerOnLiveConnection(unittest.TestCase):
         for field in ("nonce", "ciphertext", "tag"):
             self.assertNotEqual(first[field], second[field])
         self.assertNotIn(b"pw-alice", b"".join(s.wire.sent))
+
+
+class TestRegistrationAndKeyDirectory(unittest.TestCase):
+    """Phase 2: server key fetch, registration over the network, signed key records."""
+
+    setUp = TestEndToEndMessaging.setUp
+    tearDown = TestEndToEndMessaging.tearDown
+    _accept_loop = TestEndToEndMessaging._accept_loop
+    _connect = TestEndToEndMessaging._connect
+    _read_reply = TestEndToEndMessaging._read_reply
+
+    def _send_first(self, build) -> tuple:
+        """Handshakes, then sends build(h) as the first encrypted packet. Returns (sock, sock_file, k_s2c)."""
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=TIMEOUT)
+        self.addCleanup(sock.close)
+        sock_file = sock.makefile("rb")
+        self.addCleanup(sock_file.close)
+        k_c2s, k_s2c, h = perform_handshake(sock, sock_file, self.server_pub_pem)
+        out_p, out_c = queue.Queue(), queue.Queue()
+        EncryptionWorker(k_c2s, out_p, out_c).start()
+        out_p.put(json.dumps(build(h)).encode("utf-8"))
+        send_json(sock, record_to_packet(out_c.get(timeout=TIMEOUT)))
+        out_p.put(None)
+        return sock, sock_file, k_s2c
+
+    def _register(self, username, password, priv, pub, sign_with=None) -> dict:
+        with redirect_stdout(StringIO()):
+            sock, sock_file, k_s2c = self._send_first(
+                lambda h: build_register(username, password, sign_with or priv, pub, h))
+            return self._read_reply(sock_file, k_s2c)
+
+    def test_unpinned_client_can_fetch_server_key_then_handshake(self):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=TIMEOUT)
+        sock_file = sock.makefile("rb")
+        try:
+            offered = fetch_server_key(sock, sock_file)
+            self.assertEqual(offered, self.server_pub_pem)
+            # The same connection continues with the normal signed handshake.
+            k_c2s, k_s2c, h = perform_handshake(sock, sock_file, offered)
+            self.assertEqual(len(h), 32)
+        finally:
+            sock_file.close()
+            sock.close()
+
+    def test_register_over_network_logs_in_and_publishes_signed_key(self):
+        dave_priv, dave_pub = generate_rsa_keypair()
+        reply = self._register("dave", "pw-dave-123", dave_priv, dave_pub)
+        self.assertEqual(reply["type"], "REGISTER_OK")
+        record = check_register_ok(reply, self.server_pub_pem, "dave", dave_pub)
+        self.assertEqual(record["username"], "dave")
+        with server.clients_lock:
+            self.assertIn("dave", server.active_clients)  # registering also logs in
+        self.assertTrue(auth.verify_user("dave", "pw-dave-123"))
+        self.assertEqual(auth.load_public_key("dave"), dave_pub)
+
+        alice = self._connect("alice", "pw-alice")
+        alice.send_ctrl({"type": "GET_PUBKEY", "username": "dave"})
+        pkt = alice.received.get(timeout=TIMEOUT)
+        self.assertEqual(check_pubkey_packet(pkt, self.server_pub_pem), ("dave", dave_pub))
+
+    def test_register_without_matching_private_key_rejected(self):
+        # Registering someone else's public key fails: the signature proves possession.
+        _, victim_pub = generate_rsa_keypair()
+        mallory_priv, _ = generate_rsa_keypair()
+        reply = self._register("mallory", "pw-mallory", mallory_priv, victim_pub)
+        self.assertEqual(reply["type"], "AUTH_FAIL")
+        self.assertIn("Signature", reply["reason"])
+        self.assertFalse(auth.user_exists("mallory"))
+
+    def test_register_taken_name_or_bad_input_rejected(self):
+        priv, pub = generate_rsa_keypair()
+        for username, password in (("bob", "pw-new-bob"), ("../x", "pw-long-enough"), ("eve", "short")):
+            with self.subTest(username=username):
+                reply = self._register(username, password, priv, pub)
+                self.assertEqual(reply["type"], "AUTH_FAIL")
+        self.assertEqual(auth.load_public_key("bob"), self.keys["bob"][1])  # untouched
+        self.assertFalse(auth.user_exists("eve"))
+
+    def test_client_rejects_swapped_key_or_record(self):
+        alice = self._connect("alice", "pw-alice")
+        alice.send_ctrl({"type": "GET_PUBKEY", "username": "bob"})
+        pkt = alice.received.get(timeout=TIMEOUT)
+        self.assertEqual(pkt["type"], "PUBKEY")
+        self.assertEqual(check_pubkey_packet(pkt, self.server_pub_pem), ("bob", self.keys["bob"][1]))
+
+        charlie_pub = self.keys["charlie"][1]
+        swapped_key = dict(pkt, public_pem=b64e(charlie_pub))
+        renamed = dict(pkt, username="charlie")
+        no_record = {k: v for k, v in pkt.items() if k not in ("record", "record_sig")}
+        _, impostor_pub = generate_rsa_keypair()
+        for bad in (swapped_key, renamed, no_record):
+            with self.subTest(bad=sorted(bad)), self.assertRaises(ValueError):
+                check_pubkey_packet(bad, self.server_pub_pem)
+        with self.assertRaises(ValueError):  # a record checked against the wrong server key
+            check_pubkey_packet(pkt, impostor_pub)
+
+    def test_passwd_changes_password_only_with_old_password(self):
+        alice = self._connect("alice", "pw-alice")
+        with redirect_stdout(StringIO()):
+            alice.send_ctrl({"type": "PASSWD", "old_password": "wrong-one", "new_password": "pw-alice-2"})
+            self.assertEqual(alice.received.get(timeout=TIMEOUT)["type"], "PASSWD_FAIL")
+            alice.send_ctrl({"type": "PASSWD", "old_password": "pw-alice", "new_password": "pw-alice-2"})
+            self.assertEqual(alice.received.get(timeout=TIMEOUT)["type"], "PASSWD_OK")
+        self.assertTrue(auth.verify_user("alice", "pw-alice-2"))
+        self.assertFalse(auth.verify_user("alice", "pw-alice"))

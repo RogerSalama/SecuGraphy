@@ -2,6 +2,12 @@
 
 Every packet is one line of JSON terminated by "\\n".
 
+Server key fetch (plaintext, optional, only before HELLO):
+    C -> S  {"type": "GET_SERVER_KEY"}
+    S -> C  {"type": "SERVER_KEY", "public_pem": b64 PEM}
+  A client with no pinned key for this server asks for it, shows the fingerprint
+  to the user, and pins it only if the user confirms it.
+
 Handshake (plaintext, signed ECDH; see crypto_modules/key_exchange.py):
     C -> S  {"type": "HELLO", "client_eph": b64 DER P-256, "client_nonce": b64 16 bytes}
     S -> C  {"type": "SERVER_HELLO", "server_eph": b64, "server_nonce": b64,
@@ -12,6 +18,20 @@ Everything after that is a MSG record (client sends under k_c2s, server under
 k_s2c), whose fields come from the EncryptionWorker:
     {"type": "MSG", "seq": int, "nonce": b64, "ciphertext": b64, "tag": b64}
 seq is authenticated by the EAX tag (worker.py); there is no plaintext hash.
+
+First encrypted packet from the client: either log in or register.
+    AUTH      {"username", "password", "client_sig"}
+    REGISTER  {"username", "password", "public_pem": b64, "client_sig"}
+  client_sig = RSA-PSS(user's private key, h || "client"). For REGISTER it proves
+  the client holds the private key of the public key it is registering.
+    S -> C  AUTH_OK | AUTH_FAIL {"reason"}
+            REGISTER_OK {"record", "record_sig"} | AUTH_FAIL {"reason"}
+
+After login:
+    LIST_USERS -> USERS {"users"}
+    GET_PUBKEY {"username"} -> PUBKEY {"username", "public_pem", "record", "record_sig"}
+    PASSWD {"old_password", "new_password"} -> PASSWD_OK | PASSWD_FAIL {"reason"}
+    E2E_MSG (relayed to the recipient)
 """
 import base64
 import json
@@ -25,11 +45,18 @@ MAX_LINE = 64 * 1024
 
 # Message types
 MSG = "MSG"
+GET_SERVER_KEY = "GET_SERVER_KEY"
+SERVER_KEY = "SERVER_KEY"
 HELLO = "HELLO"
 SERVER_HELLO = "SERVER_HELLO"
 AUTH = "AUTH"
 AUTH_OK = "AUTH_OK"
 AUTH_FAIL = "AUTH_FAIL"
+REGISTER = "REGISTER"
+REGISTER_OK = "REGISTER_OK"
+PASSWD = "PASSWD"
+PASSWD_OK = "PASSWD_OK"
+PASSWD_FAIL = "PASSWD_FAIL"
 LIST_USERS = "LIST_USERS"
 USERS = "USERS"
 GET_PUBKEY = "GET_PUBKEY"
@@ -37,7 +64,7 @@ PUBKEY = "PUBKEY"
 E2E_MSG = "E2E_MSG"
 ERROR = "ERROR"
 
-# The client signs h || CLIENT_SIG_LABEL in AUTH, so its signature can never be
+# The client signs h || CLIENT_SIG_LABEL in AUTH and REGISTER, so its signature can never be
 # mistaken for (or replayed as) a signature made in another role.
 CLIENT_SIG_LABEL = b"client"
 
