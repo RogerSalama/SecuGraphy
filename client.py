@@ -119,9 +119,14 @@ def decrypt_e2e_envelope(pkt: dict, own_private_pem: bytes) -> tuple[str, str]:
 
     msg_key = unwrap_session_key(wrapped_key, own_private_pem)
     inner_bytes = decrypt_aes(msg_key, nonce, ciphertext, tag)
-    inner = json.loads(inner_bytes.decode("utf-8"))
-    text = inner["text"]
-    if not verify_sha256(text.encode("utf-8"), inner["sha256"]):
+    # The sender controls the inner payload: anything malformed must surface as
+    # ValueError (caught by inbound_handler), never AttributeError, which would
+    # silently kill the receiving thread.
+    inner = decode_json(inner_bytes)
+    text = inner.get("text")
+    if not isinstance(text, str):
+        raise ValueError("Inner payload has no text string.")
+    if not verify_sha256(text.encode("utf-8"), inner.get("sha256")):
         raise ValueError("Inner SHA-256 digest mismatch.")
     return pkt.get("from", "unknown"), text
 

@@ -17,9 +17,11 @@ from client import (
     decrypt_e2e_envelope,
     perform_handshake,
 )
-from protocol import packet_to_record, record_to_packet, recv_json, send_json
+from protocol import b64e, packet_to_record, record_to_packet, recv_json, send_json
 from crypto_modules import auth
 from crypto_modules.asymmetric import generate_rsa_keypair
+from crypto_modules.block_cipher import encrypt_aes
+from crypto_modules.key_manager import generate_session_key, wrap_session_key
 from worker import DecryptionWorker, EncryptionWorker
 
 TIMEOUT = 5
@@ -216,6 +218,33 @@ class TestEndToEndMessaging(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             decrypt_e2e_envelope(env, bob_priv)
+
+    def test_malformed_inner_payload_raises_value_error(self) -> None:
+        # An authenticated sender controls the inner JSON. Anything malformed must
+        # surface as ValueError (which client.inbound_handler catches), never as
+        # AttributeError, which would kill the recipient's receiving thread.
+        bob_pub = auth.load_public_key("bob")
+        bob_priv = auth.load_user_private_key("bob", "pw-bob-123")
+        malformed_inners = [
+            {"text": 42, "sha256": "00"},
+            {"text": None, "sha256": "00"},
+            {"text": ["a"], "sha256": "00"},
+            {"sha256": "00"},
+            {"text": "hi"},
+            ["text", "hi"],
+            "just a string",
+        ]
+        for inner in malformed_inners:
+            with self.subTest(inner=inner):
+                msg_key = generate_session_key()
+                nonce, ct, tag = encrypt_aes(msg_key, json.dumps(inner).encode("utf-8"))
+                env = {
+                    "type": "E2E_MSG", "from": "alice",
+                    "wrapped_key": b64e(wrap_session_key(msg_key, bob_pub)),
+                    "nonce": b64e(nonce), "ciphertext": b64e(ct), "tag": b64e(tag),
+                }
+                with self.assertRaises(ValueError):
+                    decrypt_e2e_envelope(env, bob_priv)
 
     def _raw_login(self, username: str, password: str, server_pub_pem=None, priv_pem=None):
         """Handshakes and sends one AUTH on a fresh socket.
