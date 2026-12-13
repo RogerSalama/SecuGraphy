@@ -17,6 +17,7 @@ from client import (
     check_pubkey_packet,
     check_register_ok,
     fetch_server_key,
+    fetch_server_key_once,
     perform_handshake,
 )
 from protocol import b64e, packet_to_record, record_to_packet, recv_json, send_json
@@ -580,6 +581,35 @@ class TestRegistrationAndKeyDirectory(unittest.TestCase):
         finally:
             sock_file.close()
             sock.close()
+
+    def test_key_fetch_connection_is_closed_at_once(self):
+        """The key-fetch connection must end as soon as the key arrives, not linger
+        until the server's AUTH_TIMEOUT while the user compares fingerprints."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+        seen = {}
+
+        def stub_server():
+            conn, _ = listener.accept()
+            with conn, conn.makefile("rb") as f:
+                seen["request"] = recv_json(f)
+                send_json(conn, {"type": "SERVER_KEY", "public_pem": b64e(self.server_pub_pem)})
+                conn.settimeout(2)
+                try:
+                    seen["after"] = conn.recv(1)          # b"" means the client closed
+                except socket.timeout:
+                    seen["after"] = "still open"
+
+        t = threading.Thread(target=stub_server, daemon=True)
+        t.start()
+        offered = fetch_server_key_once("127.0.0.1", port)
+        t.join(timeout=5)
+        self.assertEqual(offered, self.server_pub_pem)
+        self.assertEqual(seen["request"], {"type": "GET_SERVER_KEY"})
+        self.assertEqual(seen["after"], b"")
 
     def test_register_over_network_logs_in_and_publishes_signed_key(self):
         dave_priv, dave_pub = generate_rsa_keypair()

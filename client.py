@@ -93,6 +93,18 @@ def fetch_server_key(sock: socket.socket, sock_file) -> bytes:
     return public_pem
 
 
+def fetch_server_key_once(host: str, port: int, timeout: float = 10) -> bytes:
+    """Fetches the server's key on a short connection of its own and closes it at once.
+
+    Both the socket and its makefile() reader are closed: closing only the socket
+    would leave the TCP connection open while the reader still references it, and
+    the server would wait for HELLO until its AUTH_TIMEOUT runs out.
+    """
+    with socket.create_connection((host, port), timeout=timeout) as sock, \
+            sock.makefile("rb") as sock_file:
+        return fetch_server_key(sock, sock_file)
+
+
 def confirm_server_key(sid: str, public_pem: bytes, ask=None) -> bool:
     """Shows a new server's fingerprint and asks the user to accept it (trust on first use)."""
     ask = ask or input
@@ -279,16 +291,14 @@ def main() -> None:
     if server_pub_pem is None:
         # Fetch on a short connection of its own: comparing a fingerprint takes a
         # person longer than the server waits for HELLO (server.AUTH_TIMEOUT).
-        sock, sock_file = connect()
-        if sock is None:
-            return
         try:
-            offered = fetch_server_key(sock, sock_file)
+            offered = fetch_server_key_once(args.host, args.port)
+        except ConnectionRefusedError:
+            print(f"[ERROR] No server is listening on {args.host}:{args.port}. Is server.py running?")
+            return
         except (HandshakeError, OSError) as exc:
             print(f"[ERROR] Could not get the server's key: {exc}")
             return
-        finally:
-            sock.close()
         if not confirm_server_key(sid, offered):
             print("[ERROR] Server key not trusted; disconnecting.")
             return
