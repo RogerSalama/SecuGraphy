@@ -164,11 +164,21 @@ def enqueue_json(out_plain_q: queue.Queue, payload: dict) -> None:
 
 
 def relay_e2e_message(sender: str, pkt: dict, sender_out_q: queue.Queue) -> None:
-    """Relays an E2E-encrypted envelope to the target user without decrypting it."""
+    """Relays an E2E envelope to its recipient unchanged, without decrypting it.
+
+    The envelope is signed by its author, so the server cannot alter it; it only
+    checks that "from" is the user logged in on this connection, so a client
+    cannot make a message look as if another user sent it.
+    """
     target = pkt.get("to")
-    required = ("wrapped_key", "nonce", "ciphertext", "tag")
-    if not isinstance(target, str) or not all(isinstance(pkt.get(k), str) for k in required):
+    claimed = pkt.get("from")
+    if not isinstance(target, str) or not isinstance(claimed, str):
         enqueue_json(sender_out_q, {"type": ERROR, "reason": "Malformed E2E_MSG packet."})
+        return
+    if claimed != sender:
+        print(f"[SPOOF] '{sender}' sent an envelope claiming to be from {claimed!r}; dropped.")
+        enqueue_json(sender_out_q, {"type": ERROR,
+                                    "reason": "Envelope sender does not match your login; dropped."})
         return
 
     with clients_lock:
@@ -178,16 +188,10 @@ def relay_e2e_message(sender: str, pkt: dict, sender_out_q: queue.Queue) -> None
         enqueue_json(sender_out_q, {"type": ERROR, "reason": f"User '{target}' is not online."})
         return
 
-    relayed = {
-        "type": E2E_MSG,
-        "from": sender,
-        "wrapped_key": pkt["wrapped_key"],
-        "nonce": pkt["nonce"],
-        "ciphertext": pkt["ciphertext"],
-        "tag": pkt["tag"],
-    }
-    enqueue_json(target_q, relayed)
-    print(f"[RELAY] '{sender}' -> '{target}' | ciphertext={pkt['ciphertext']}")
+    payload = encode_json(pkt)
+    target_q.put(payload)
+    # Metadata only: who, to whom, how big. Never the ciphertext or any key material.
+    print(f"[RELAY] '{sender}' -> '{target}' ({len(payload)} bytes)")
 
 
 def server_handshake(conn: socket.socket, sock_file, server_priv_pem: bytes,
@@ -419,7 +423,8 @@ def handle_client(conn: socket.socket, addr: tuple, server_priv_pem: bytes,
                             "record_sig": b64e(record_sig),
                         })
                     except (ValueError, FileNotFoundError) as exc:
-                        enqueue_json(out_plain_q, {"type": ERROR, "reason": str(exc)})
+                        enqueue_json(out_plain_q, {"type": ERROR, "reason": str(exc),
+                                                   "username": target if isinstance(target, str) else ""})
                 elif pkt_type == PASSWD:
                     handle_passwd(username, ip, pkt, out_plain_q)
                 elif pkt_type == E2E_MSG:

@@ -1,13 +1,18 @@
 import argparse
 import getpass
-import json
 import queue
 import socket
 import threading
 
 from crypto_modules.auth import check_new_credentials, is_valid_username
-from crypto_modules.block_cipher import decrypt_aes, encrypt_aes
-from crypto_modules.hashing import sha256_digest, verify_sha256
+from crypto_modules.e2e import (
+    E2EError,
+    E2EReceiver,
+    E2ESender,
+    ReplayError,
+    TamperError,
+    envelope_sender,
+)
 from crypto_modules.key_exchange import (
     derive_session_keys,
     new_ephemeral,
@@ -20,11 +25,6 @@ from crypto_modules.key_directory import (
     public_key_der,
     safety_code,
     verify_key_record,
-)
-from crypto_modules.key_manager import (
-    generate_session_key,
-    unwrap_session_key,
-    wrap_session_key,
 )
 from crypto_modules.signatures import sign_pss, verify_pss
 from protocol import (
@@ -189,46 +189,6 @@ def check_pubkey_packet(pkt: dict, server_pub_pem: bytes) -> tuple[str, bytes]:
     if not verify_key_record(server_pub_pem, peer_user, public_pem, pkt.get("record"), record_sig):
         raise ValueError(f"The key for '{peer_user}' has no valid server-signed record.")
     return peer_user, public_pem
-
-
-def build_e2e_envelope(recipient: str, text: str, recipient_pub_pem: bytes) -> dict:
-    """Encrypts text with an ephemeral AES key wrapped with the recipient's RSA public key."""
-    inner_bytes = json.dumps({
-        "text": text,
-        "sha256": sha256_digest(text.encode("utf-8")),
-    }).encode("utf-8")
-    msg_key = generate_session_key()
-    nonce, ciphertext, tag = encrypt_aes(msg_key, inner_bytes)
-    wrapped_key = wrap_session_key(msg_key, recipient_pub_pem)
-    return {
-        "type": E2E_MSG,
-        "to": recipient,
-        "wrapped_key": b64e(wrapped_key),
-        "nonce": b64e(nonce),
-        "ciphertext": b64e(ciphertext),
-        "tag": b64e(tag),
-    }
-
-
-def decrypt_e2e_envelope(pkt: dict, own_private_pem: bytes) -> tuple[str, str]:
-    """Unwraps and decrypts an E2E_MSG packet using the recipient's RSA private key."""
-    wrapped_key = b64d(pkt["wrapped_key"])
-    nonce = b64d(pkt["nonce"])
-    ciphertext = b64d(pkt["ciphertext"])
-    tag = b64d(pkt["tag"])
-
-    msg_key = unwrap_session_key(wrapped_key, own_private_pem)
-    inner_bytes = decrypt_aes(msg_key, nonce, ciphertext, tag)
-    # The sender controls the inner payload: anything malformed must surface as
-    # ValueError (caught by inbound_handler), never AttributeError, which would
-    # silently kill the receiving thread.
-    inner = decode_json(inner_bytes)
-    text = inner.get("text")
-    if not isinstance(text, str):
-        raise ValueError("Inner payload has no text string.")
-    if not verify_sha256(text.encode("utf-8"), inner.get("sha256")):
-        raise ValueError("Inner SHA-256 digest mismatch.")
-    return pkt.get("from", "unknown"), text
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -421,9 +381,15 @@ def main() -> None:
     peer_pubkeys: dict[str, bytes] = {}
     # Keys that differ from the pinned one, waiting for /trust.
     pending_keys: dict[str, bytes] = {}
+    # Why the last lookup for a user failed (server error, bad record, changed key).
+    key_errors: dict[str, str] = {}
     pubkey_cond = threading.Condition()
-    last_error: list[str | None] = [None]
     passwd_replies: queue.Queue = queue.Queue()
+    # Envelopes are opened on their own thread: opening one may need a GET_PUBKEY
+    # round trip, whose answer arrives on the inbound thread.
+    e2e_in_q: queue.Queue = queue.Queue()
+    e2e_sender = E2ESender(username, own_private_pem)
+    e2e_receiver = E2EReceiver(username, own_private_pem)
 
     print(f"[SECURE CHANNEL READY] Connected as '{username}'.")
     print(f"Your key fingerprint: {format_fingerprint(fingerprint(own_public_pem))}")
@@ -435,40 +401,46 @@ def main() -> None:
     def send_control(payload: dict) -> None:
         out_plain_q.put(encode_json(payload))
 
+    def changed_key_message(peer_user: str) -> str:
+        return (f"The key for '{peer_user}' has CHANGED. Messages to and from "
+                f"'{peer_user}' are blocked until you run /trust {peer_user}.")
+
     def get_peer_pubkey(target: str, timeout: float = 5.0) -> bytes:
+        """The key for target that passed the record check and matches the pin."""
         with pubkey_cond:
             if target in peer_pubkeys:
                 return peer_pubkeys[target]
-            last_error[0] = None
+            if target in pending_keys:
+                raise ValueError(changed_key_message(target))
+            key_errors.pop(target, None)
         send_control({"type": GET_PUBKEY, "username": target})
         with pubkey_cond:
-            deadline = pubkey_cond.wait_for(
-                lambda: target in peer_pubkeys or last_error[0] is not None,
+            answered = pubkey_cond.wait_for(
+                lambda: target in peer_pubkeys or target in key_errors,
                 timeout=timeout,
             )
             if target in peer_pubkeys:
                 return peer_pubkeys[target]
-            if last_error[0] is not None:
-                raise ValueError(last_error[0])
-            if not deadline:
+            if not answered:
                 raise TimeoutError(f"Timed out fetching public key for '{target}'.")
-            raise ValueError(f"Could not fetch public key for '{target}'.")
+            raise ValueError(key_errors[target])
 
     def handle_pubkey(pkt: dict) -> None:
         try:
             peer_user, pub_pem = check_pubkey_packet(pkt, server_pub_pem)
         except ValueError as exc:
             say(f"[TAMPER ALERT] {exc}")
-            with pubkey_cond:
-                last_error[0] = str(exc)
-                pubkey_cond.notify_all()
+            claimed = pkt.get("username")
+            if isinstance(claimed, str):
+                with pubkey_cond:
+                    key_errors[claimed] = str(exc)
+                    pubkey_cond.notify_all()
             return
         status = store.check_peer_key(peer_user, pub_pem)
         if status == KEY_CHANGED:
             with pubkey_cond:
                 pending_keys[peer_user] = pub_pem
-                last_error[0] = (f"The key for '{peer_user}' has CHANGED. Messages to "
-                                 f"'{peer_user}' are blocked until you run /trust {peer_user}.")
+                key_errors[peer_user] = changed_key_message(peer_user)
                 pubkey_cond.notify_all()
             say(f"[WARNING] !!! The key for '{peer_user}' is not the one you pinned !!!\n"
                 f"[WARNING] New fingerprint: {format_fingerprint(fingerprint(pub_pem))}\n"
@@ -504,19 +476,42 @@ def main() -> None:
             elif pkt_type in (PASSWD_OK, PASSWD_FAIL):
                 passwd_replies.put(pkt)
             elif pkt_type == ERROR:
-                reason = pkt.get("reason", "Unknown error")
-                with pubkey_cond:
-                    last_error[0] = reason
-                    pubkey_cond.notify_all()
+                reason = str(pkt.get("reason", "Unknown error"))
+                about = pkt.get("username")
+                if isinstance(about, str):  # answer to a GET_PUBKEY
+                    with pubkey_cond:
+                        key_errors[about] = reason
+                        pubkey_cond.notify_all()
                 say(f"[SERVER] {reason}")
             elif pkt_type == E2E_MSG:
+                e2e_in_q.put(pkt)
+        e2e_in_q.put(None)
+
+    def e2e_handler():
+        """Checks, in order: pinned sender key, signature, freshness, decryption."""
+        while True:
+            pkt = e2e_in_q.get()
+            if pkt is None:
+                break
+            try:
+                claimed = envelope_sender(pkt)
                 try:
-                    sender, text = decrypt_e2e_envelope(pkt, own_private_pem)
-                    say(f"[{sender}]: {text}")
-                except (ValueError, KeyError, TypeError) as exc:
-                    say(f"[TAMPER ALERT] Failed to decrypt E2E message: {exc}")
+                    sender_pub = get_peer_pubkey(claimed)
+                except (ValueError, TimeoutError) as exc:
+                    say(f"[WARNING] Dropped a message claiming to be from {claimed!r}: {exc}")
+                    continue
+                sender, text = e2e_receiver.open(pkt, sender_pub)
+            except ReplayError as exc:
+                say(f"[REPLAY] Dropped: {exc}")
+            except TamperError as exc:
+                say(f"[TAMPER ALERT] Dropped: {exc}")
+            except E2EError as exc:
+                say(f"[WARNING] Dropped an invalid message: {exc}")
+            else:
+                say(f"[{sender}]: {text}")
 
     threading.Thread(target=inbound_handler, daemon=True).start()
+    threading.Thread(target=e2e_handler, daemon=True).start()
 
     def cmd_verify(target: str) -> None:
         if target == username:
@@ -637,7 +632,7 @@ def main() -> None:
                     continue
 
                 pub_pem = get_peer_pubkey(target)
-                send_control(build_e2e_envelope(target, msg_text, pub_pem))
+                send_control(e2e_sender.seal(target, pub_pem, msg_text))
             except (ValueError, TimeoutError) as exc:
                 print(f"[ERROR] {exc}")
     except (KeyboardInterrupt, EOFError):

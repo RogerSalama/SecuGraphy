@@ -13,20 +13,17 @@ import server
 from client import (
     HandshakeError,
     build_auth,
-    build_e2e_envelope,
     build_register,
     check_pubkey_packet,
     check_register_ok,
-    decrypt_e2e_envelope,
     fetch_server_key,
     perform_handshake,
 )
 from protocol import b64e, packet_to_record, record_to_packet, recv_json, send_json
 from crypto_modules import auth
 from crypto_modules.asymmetric import generate_rsa_keypair
+from crypto_modules.e2e import E2EError, E2EReceiver, E2ESender, ReplayError
 from crypto_modules.key_directory import make_key_record, sign_key_record
-from crypto_modules.block_cipher import encrypt_aes
-from crypto_modules.key_manager import generate_session_key, wrap_session_key
 from worker import DecryptionWorker, EncryptionWorker
 
 TIMEOUT = 5
@@ -188,27 +185,31 @@ class TestEndToEndMessaging(unittest.TestCase):
             self.assertEqual(pubkey_pkt["type"], "PUBKEY")
             bob_pub_pem = base64.b64decode(pubkey_pkt["public_pem"])
 
-            envelope = build_e2e_envelope("bob", secret_text, bob_pub_pem)
+            envelope = E2ESender("alice", self.keys["alice"][0]).seal("bob", bob_pub_pem, secret_text)
             alice.send_ctrl(envelope)
 
             relayed = bob.received.get(timeout=TIMEOUT)
 
-        # Bob decrypts the exact message from Alice.
-        self.assertEqual(relayed["type"], "E2E_MSG")
-        sender, plaintext = decrypt_e2e_envelope(relayed, bob.own_priv_pem)
-        self.assertEqual((sender, plaintext), ("alice", secret_text))
+        # The server forwards the signed envelope exactly as Alice built it.
+        self.assertEqual(relayed, envelope)
+        # Bob checks Alice's signature and decrypts the exact message.
+        bob_rx = E2EReceiver("bob", bob.own_priv_pem)
+        self.assertEqual(bob_rx.open(relayed, self.keys["alice"][1]), ("alice", secret_text))
 
         # Charlie never receives anything.
         with self.assertRaises(queue.Empty):
             charlie.received.get(timeout=0.3)
 
-        # Even if Charlie intercepts the raw E2E packet, Charlie cannot decrypt it.
-        with self.assertRaises(ValueError):
-            decrypt_e2e_envelope(relayed, charlie.own_priv_pem)
+        # Even if Charlie intercepts the raw E2E packet, Charlie cannot use it.
+        with self.assertRaises(E2EError):
+            E2EReceiver("charlie", charlie.own_priv_pem).open(relayed, self.keys["alice"][1])
 
-        # The server never logs or sees the plaintext.
-        self.assertNotIn(secret_text, server_out.getvalue())
-        self.assertIn("[RELAY] 'alice' -> 'bob'", server_out.getvalue())
+        # The server logs only metadata: no plaintext, no ciphertext, no wrapped key.
+        log = server_out.getvalue()
+        self.assertNotIn(secret_text, log)
+        self.assertNotIn(envelope["ciphertext"], log)
+        self.assertNotIn(envelope["wrapped_key"], log)
+        self.assertIn("[RELAY] 'alice' -> 'bob' (", log)
 
     def test_list_users_and_offline_error(self) -> None:
         alice = self._connect("alice", "pw-alice")
@@ -219,51 +220,41 @@ class TestEndToEndMessaging(unittest.TestCase):
         self.assertEqual(users_pkt["type"], "USERS")
         self.assertEqual(users_pkt["users"], ["alice", "bob"])
 
-        bob_pub = auth.load_public_key("bob")
-        alice.send_ctrl(build_e2e_envelope("dave", "hello?", bob_pub))
+        alice.send_ctrl(E2ESender("alice", self.keys["alice"][0]).seal("dave", self.keys["bob"][1], "hello?"))
         err_pkt = alice.received.get(timeout=TIMEOUT)
         self.assertEqual(err_pkt["type"], "ERROR")
         self.assertIn("dave", err_pkt["reason"])
 
-    def test_tampered_e2e_envelope_rejected(self) -> None:
-        bob_pub = auth.load_public_key("bob")
-        bob_priv = self.keys["bob"][0]
-        env = build_e2e_envelope("bob", "authentic message", bob_pub)
-        env["from"] = "alice"
+    def test_server_drops_envelope_with_spoofed_sender(self) -> None:
+        # Alice builds a message that claims to come from Bob. The server refuses it
+        # because she is not logged in as Bob (and Charlie could not verify it anyway).
+        alice = self._connect("alice", "pw-alice")
+        charlie = self._connect("charlie", "pw-charlie")
+        forged = E2ESender("bob", self.keys["alice"][0]).seal("charlie", self.keys["charlie"][1], "hi, it's bob")
+        with redirect_stdout(StringIO()) as out:
+            alice.send_ctrl(forged)
+            err_pkt = alice.received.get(timeout=TIMEOUT)
+        self.assertEqual(err_pkt["type"], "ERROR")
+        self.assertIn("does not match your login", err_pkt["reason"])
+        self.assertIn("[SPOOF] 'alice'", out.getvalue())
+        with self.assertRaises(queue.Empty):
+            charlie.received.get(timeout=0.3)
 
-        ct = bytearray(base64.b64decode(env["ciphertext"]))
-        ct[0] ^= 0xFF
-        env["ciphertext"] = base64.b64encode(bytes(ct)).decode("ascii")
-
-        with self.assertRaises(ValueError):
-            decrypt_e2e_envelope(env, bob_priv)
-
-    def test_malformed_inner_payload_raises_value_error(self) -> None:
-        # An authenticated sender controls the inner JSON. Anything malformed must
-        # surface as ValueError (which client.inbound_handler catches), never as
-        # AttributeError, which would kill the recipient's receiving thread.
-        bob_pub = auth.load_public_key("bob")
-        bob_priv = self.keys["bob"][0]
-        malformed_inners = [
-            {"text": 42, "sha256": "00"},
-            {"text": None, "sha256": "00"},
-            {"text": ["a"], "sha256": "00"},
-            {"sha256": "00"},
-            {"text": "hi"},
-            ["text", "hi"],
-            "just a string",
-        ]
-        for inner in malformed_inners:
-            with self.subTest(inner=inner):
-                msg_key = generate_session_key()
-                nonce, ct, tag = encrypt_aes(msg_key, json.dumps(inner).encode("utf-8"))
-                env = {
-                    "type": "E2E_MSG", "from": "alice",
-                    "wrapped_key": b64e(wrap_session_key(msg_key, bob_pub)),
-                    "nonce": b64e(nonce), "ciphertext": b64e(ct), "tag": b64e(tag),
-                }
-                with self.assertRaises(ValueError):
-                    decrypt_e2e_envelope(env, bob_priv)
+    def test_replayed_envelope_through_server_is_dropped_by_recipient(self) -> None:
+        # Whoever resends an envelope (a malicious server, or a sender's client) gets
+        # it delivered twice, but Bob accepts it only once.
+        alice = self._connect("alice", "pw-alice")
+        bob = self._connect("bob", "pw-bob-123")
+        env = E2ESender("alice", self.keys["alice"][0]).seal("bob", self.keys["bob"][1], "pay 10 EGP")
+        with redirect_stdout(StringIO()):
+            alice.send_ctrl(env)
+            alice.send_ctrl(env)
+            first = bob.received.get(timeout=TIMEOUT)
+            second = bob.received.get(timeout=TIMEOUT)
+        bob_rx = E2EReceiver("bob", self.keys["bob"][0])
+        self.assertEqual(bob_rx.open(first, self.keys["alice"][1])[1], "pay 10 EGP")
+        with self.assertRaises(ReplayError):
+            bob_rx.open(second, self.keys["alice"][1])
 
     def _raw_login(self, username: str, password: str, server_pub_pem=None, priv_pem=None):
         """Handshakes and sends one AUTH on a fresh socket.

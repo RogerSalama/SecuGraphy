@@ -85,6 +85,7 @@ Secugraphy/
 │   ├── key_exchange.py          # Module 4b: Ephemeral ECDH P-256 + HKDF-SHA256 channel keys
 │   ├── key_manager.py           # Module 4: Message-key wrapping & password-protected disk keystore
 │   ├── key_directory.py         # Key fingerprints, server-signed key records, /verify safety codes
+│   ├── e2e.py                   # Signed end-to-end envelopes, replay checks, text sanitizing
 │   └── auth.py                  # Module 5: Server-side user store (password hashes, public keys, key records)
 ├── keystore.py                  # Client-side store: own keypair, pinned server keys, pinned peer keys
 ├── server_data/                 # Created by the server (not in git): server keypair, users.json
@@ -283,7 +284,19 @@ SENDER                                                   RECEIVER
 ```
 
 ### Stage 4: End-to-End Messages
-Inside the channel, a direct message is an `E2E_MSG` envelope: a fresh AES key encrypts the text and is wrapped with the recipient's RSA public key (fetched with `GET_PUBKEY`, and accepted only with a valid server-signed key record and a matching pin). The server forwards it unchanged and cannot read it. Phase 3 adds RSA-PSS sender signatures and replay protection to the envelope.
+Inside the channel, a direct message is an `E2E_MSG` envelope built by `crypto_modules/e2e.py`: a fresh AES key encrypts the text and is wrapped with the recipient's RSA public key (fetched with `GET_PUBKEY`, and accepted only with a valid server-signed key record and a matching pin). The sender signs every field with RSA-PSS (`sig`, over the canonical JSON of the rest), so the recipient can prove who wrote it.
+
+```text
+SENDER (E2ESender.seal)                       SERVER                         RECIPIENT (E2EReceiver.open)
+  from, to, session (per login),               drops it if "from" is not       1. sender's pinned key (fetched and pinned on first sight)
+  counter (1, 2, ...), ts, msg_id,             the logged-in user ([SPOOF]);   2. RSA-PSS signature, and "to" is me     -> [TAMPER ALERT]
+  wrapped_key, nonce, ciphertext, tag          otherwise forwards it           3. ts within 5 min, msg_id unseen,
+  sig = RSA-PSS(sender key, all of the above)  unchanged; logs only sender,       counter above the last one            -> [REPLAY]
+                                               recipient and size              4. unwrap the key and decrypt            -> [TAMPER ALERT]
+                                                                               5. strip control characters, cap at 2,000 characters, print
+```
+
+Known limit: message keys are wrapped with long-term RSA keys, so the message layer has no forward secrecy (the channel does). Someone who later steals a user's key file and password can open that user's recorded messages.
 
 ---
 
@@ -305,7 +318,7 @@ All packets are UTF-8 JSON objects terminated by `\n`, at most 64 KiB, with bina
    {"type": "MSG", "seq": 0, "nonce": "<b64 16B>", "ciphertext": "<b64>", "tag": "<b64 16B>"}
    ```
    There is no plaintext hash field: the EAX tag authenticates the record and its `seq`.
-4. **Decrypted record contents:** `AUTH {username, password, client_sig}`, `REGISTER {username, password, public_pem, client_sig}`, `AUTH_OK`, `REGISTER_OK {record, record_sig}`, `AUTH_FAIL {reason}`, `LIST_USERS`, `USERS {users}`, `GET_PUBKEY {username}`, `PUBKEY {username, public_pem, record, record_sig}`, `PASSWD {old_password, new_password}`, `PASSWD_OK`, `PASSWD_FAIL {reason}`, `E2E_MSG {to, from, wrapped_key, nonce, ciphertext, tag}`, `ERROR {reason}`.
+4. **Decrypted record contents:** `AUTH {username, password, client_sig}`, `REGISTER {username, password, public_pem, client_sig}`, `AUTH_OK`, `REGISTER_OK {record, record_sig}`, `AUTH_FAIL {reason}`, `LIST_USERS`, `USERS {users}`, `GET_PUBKEY {username}`, `PUBKEY {username, public_pem, record, record_sig}`, `PASSWD {old_password, new_password}`, `PASSWD_OK`, `PASSWD_FAIL {reason}`, `E2E_MSG {type, from, to, session, counter, ts, msg_id, wrapped_key, nonce, ciphertext, tag, sig}`, `ERROR {reason}` (with `username` when it answers a `GET_PUBKEY`).
 
 ## What the server can still see
 
